@@ -214,6 +214,50 @@ impl SkipIndex {
     }
 
     /// The last docid of entry `index` (level 0, then level 1, contiguous).
+    /// The builder that encoding the list's `count` postings left before `finish`: every block
+    /// but the last closed, the last open. Each block's last docid and start offset come from
+    /// the trailer; its posting count is positional (`LOGICAL_BLOCK_SIZE`, the last block the
+    /// rest), as encoding records it. Also returns the list's last docid.
+    ///
+    /// Appending keeps the payload unread, so the entries must hold together: block 0 starts
+    /// right after the header, starts climb inside the payload, and last docids climb. A list
+    /// read with the wrong layout's entry width fails this.
+    pub(super) fn resume(
+        &self,
+        data: &[u8],
+        count: u32,
+    ) -> Result<(SkipBuilder, u32), CorruptPostings> {
+        let corrupt = CorruptPostings::TrailerOverlap;
+        let payload_end = u32::try_from(self.level0).map_err(|_| corrupt)?;
+        let mut closed: Vec<Span> = Vec::with_capacity(self.blocks);
+        let mut remaining = count;
+        for index in 0..self.blocks {
+            let postings = remaining.min(LOGICAL_BLOCK_SIZE);
+            remaining = remaining.saturating_sub(postings);
+            let span = Span {
+                last_docid: self.last_docid(data, index).ok_or(corrupt)?,
+                start_offset: self.entry(data, index, 4).ok_or(corrupt)?,
+                postings,
+            };
+            let holds = closed.last().map_or(span.start_offset == 4, |before| {
+                span.start_offset > before.start_offset && span.last_docid > before.last_docid
+            });
+            if !holds || span.start_offset >= payload_end {
+                return Err(corrupt);
+            }
+            closed.push(span);
+        }
+        let open = closed.pop().ok_or(corrupt)?;
+        let last = open.last_docid;
+        Ok((
+            SkipBuilder {
+                closed,
+                open: Some(open),
+            },
+            last,
+        ))
+    }
+
     fn last_docid(&self, data: &[u8], index: usize) -> Option<u32> {
         self.entry(data, index, 0)
     }

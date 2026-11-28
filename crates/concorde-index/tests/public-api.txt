@@ -1,4 +1,14 @@
 pub mod concorde_index
+#[non_exhaustive] pub enum concorde_index::AppendError
+pub concorde_index::AppendError::Corrupt(concorde_index::CorruptPostings)
+pub concorde_index::AppendError::Encode(concorde_index::EncodeError)
+impl core::convert::From<concorde_index::CorruptPostings> for concorde_index::AppendError
+pub fn concorde_index::AppendError::from(concorde_index::CorruptPostings) -> Self
+impl core::convert::From<concorde_index::EncodeError> for concorde_index::AppendError
+pub fn concorde_index::AppendError::from(concorde_index::EncodeError) -> Self
+impl core::error::Error for concorde_index::AppendError
+impl core::fmt::Display for concorde_index::AppendError
+pub fn concorde_index::AppendError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum concorde_index::CorruptPostings
 pub concorde_index::CorruptPostings::BadGap
 pub concorde_index::CorruptPostings::BadGap::position: u32
@@ -12,6 +22,8 @@ pub concorde_index::CorruptPostings::Truncated
 pub concorde_index::CorruptPostings::Truncated::len: usize
 pub concorde_index::CorruptPostings::VarintOverflow
 pub concorde_index::CorruptPostings::VarintOverflow::offset: usize
+impl core::convert::From<concorde_index::CorruptPostings> for concorde_index::AppendError
+pub fn concorde_index::AppendError::from(concorde_index::CorruptPostings) -> Self
 impl core::error::Error for concorde_index::CorruptPostings
 impl core::fmt::Display for concorde_index::CorruptPostings
 pub fn concorde_index::CorruptPostings::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -23,6 +35,8 @@ pub concorde_index::EncodeError::Misaligned::frequencies: usize
 pub concorde_index::EncodeError::NotIncreasing
 pub concorde_index::EncodeError::NotIncreasing::index: usize
 pub concorde_index::EncodeError::TooLarge
+impl core::convert::From<concorde_index::EncodeError> for concorde_index::AppendError
+pub fn concorde_index::AppendError::from(concorde_index::EncodeError) -> Self
 impl core::error::Error for concorde_index::EncodeError
 impl core::fmt::Display for concorde_index::EncodeError
 pub fn concorde_index::EncodeError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -129,6 +143,8 @@ pub fn concorde_index::VarintReader<'_>::next_step(&mut self) -> core::result::R
 pub fn concorde_index::VarintReader<'_>::peek(&mut self) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
 pub fn concorde_index::VarintReader<'_>::pos(&self) -> u32
 pub fn concorde_index::VarintReader<'_>::tf(&mut self) -> core::result::Result<core::option::Option<u8>, concorde_index::CorruptPostings>
+pub fn concorde_index::append_freq_varint(&[u8], u32, u32) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::AppendError>
+pub fn concorde_index::append_varint(&[u8], u32) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::AppendError>
 pub fn concorde_index::docid_block(u32) -> usize
 pub fn concorde_index::encode_freq_varint(&[u32], &[u32]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::EncodeError>
 pub fn concorde_index::encode_varint(&[u32]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::EncodeError>

@@ -8,8 +8,9 @@
 )]
 
 use concorde_index::{
-    CorruptPostings, EncodeError, FreqVarintReader, PlainReader, Posting, PostingReader,
-    VarintReader, encode_freq_varint, encode_varint,
+    AppendError, CorruptPostings, EncodeError, FreqVarintReader, PlainReader, Posting,
+    PostingReader, VarintReader, append_freq_varint, append_varint, encode_freq_varint,
+    encode_varint,
 };
 use proptest::prelude::*;
 
@@ -364,8 +365,118 @@ fn run(reader: &mut impl PostingReader, step: &Move) -> (Option<u32>, u32) {
     (answer, reader.pos())
 }
 
+/// Every shape, extended one posting at a time from its first, matches the list encoded whole
+/// at each length: through block and stride boundaries and up to the top of the docid space.
+#[test]
+fn appending_one_at_a_time_rebuilds_every_prefix() {
+    for docids in shapes() {
+        let tfs = tfs_for(&docids);
+        let mut plain = encode_varint(&docids[..1]).unwrap();
+        let mut freq = encode_freq_varint(&docids[..1], &tfs[..1]).unwrap();
+        for len in 2..=docids.len() {
+            plain = append_varint(&plain, docids[len - 1]).unwrap();
+            freq = append_freq_varint(&freq, docids[len - 1], tfs[len - 1]).unwrap();
+            assert_eq!(
+                plain,
+                encode_varint(&docids[..len]).unwrap(),
+                "plain at {len}"
+            );
+            assert_eq!(
+                freq,
+                encode_freq_varint(&docids[..len], &tfs[..len]).unwrap(),
+                "freq at {len}"
+            );
+        }
+    }
+}
+
+/// Appending leaves the payload unread, so it checks the trailer's entries hold together; each
+/// way they can fall apart is refused on its own.
+#[test]
+fn appending_refuses_trailer_entries_that_do_not_climb() {
+    // Three blocks (300 postings) and one stride, 12-byte entries: level 0 starts 52 bytes
+    // before the end (3 + 1 entries and the block count).
+    let docids: Vec<u32> = (0..300).map(|i| i * 2 + 1).collect();
+    let list = encode_freq_varint(&docids, &tfs_for(&docids)).unwrap();
+    let level0 = list.len() - 52;
+    let field = |block: usize, offset: usize| level0 + block * 12 + offset;
+    let set = |block: usize, offset: usize, value: u32| {
+        let mut damaged = list.clone();
+        let at = field(block, offset);
+        damaged[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        damaged
+    };
+    let read = |block: usize, offset: usize| {
+        let at = field(block, offset);
+        u32::from_le_bytes(list[at..at + 4].try_into().unwrap())
+    };
+    assert!(append_freq_varint(&list, 1000, 1).is_ok());
+    let refused = [
+        // Block 1 starts where block 0 does; its last docid still climbs.
+        set(1, 4, read(0, 4)),
+        // Block 1 ends on block 0's last docid; its start still climbs.
+        set(1, 0, read(0, 0)),
+        // The last block starts at the payload's end, past every posting.
+        set(2, 4, u32::try_from(level0).unwrap()),
+    ];
+    for damaged in refused {
+        assert_eq!(
+            append_freq_varint(&damaged, 1000, 1),
+            Err(AppendError::Corrupt(CorruptPostings::TrailerOverlap))
+        );
+    }
+}
+
+#[test]
+fn appending_rejects_a_docid_that_does_not_increase_and_damaged_lists() {
+    let list = encode_freq_varint(&[3, 9], &[1, 2]).unwrap();
+    for docid in [0, 3, 9] {
+        assert_eq!(
+            append_freq_varint(&list, docid, 1),
+            Err(AppendError::Encode(EncodeError::NotIncreasing { index: 2 }))
+        );
+    }
+    assert_eq!(
+        append_freq_varint(&list[..3], 10, 1),
+        Err(AppendError::Corrupt(CorruptPostings::Truncated { len: 3 }))
+    );
+    // A plain list read with the frequency layout's trailer width.
+    let plain = encode_varint(&(0..5000).collect::<Vec<u32>>()).unwrap();
+    assert!(matches!(
+        append_freq_varint(&plain, 6000, 1),
+        Err(AppendError::Corrupt(_))
+    ));
+    for error in [
+        AppendError::Corrupt(CorruptPostings::TrailerOverlap),
+        AppendError::Encode(EncodeError::TooLarge),
+    ] {
+        assert_ne!(error.to_string(), "");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn an_appended_list_is_the_list_encoded_whole(
+        docids in docids(),
+        gap in 1u32..1 << 20,
+        tf in any::<u32>(),
+    ) {
+        let tfs = tfs_for(&docids);
+        let docid = docids[docids.len() - 1] + gap;
+        let (mut extended, mut extended_tfs) = (docids.clone(), tfs.clone());
+        extended.push(docid);
+        extended_tfs.push(tf);
+        prop_assert_eq!(
+            append_freq_varint(&encode_freq_varint(&docids, &tfs).unwrap(), docid, tf).unwrap(),
+            encode_freq_varint(&extended, &extended_tfs).unwrap()
+        );
+        prop_assert_eq!(
+            append_varint(&encode_varint(&docids).unwrap(), docid).unwrap(),
+            encode_varint(&extended).unwrap()
+        );
+    }
 
     #[test]
     fn cursors_follow_the_model(docids in docids(), steps in moves()) {

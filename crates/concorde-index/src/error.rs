@@ -46,6 +46,40 @@ impl fmt::Display for EncodeError {
 
 impl core::error::Error for EncodeError {}
 
+/// Why a posting cannot be appended to an encoded list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AppendError {
+    /// The list is damaged or of another layout.
+    Corrupt(CorruptPostings),
+    /// The extended list cannot be encoded: the docid does not exceed the list's last, or the
+    /// list would outgrow its layout's 32-bit counts and offsets.
+    Encode(EncodeError),
+}
+
+impl From<CorruptPostings> for AppendError {
+    fn from(error: CorruptPostings) -> Self {
+        Self::Corrupt(error)
+    }
+}
+
+impl From<EncodeError> for AppendError {
+    fn from(error: EncodeError) -> Self {
+        Self::Encode(error)
+    }
+}
+
+impl fmt::Display for AppendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Corrupt(error) => write!(f, "cannot append to the list: {error}"),
+            Self::Encode(error) => write!(f, "cannot append to the list: {error}"),
+        }
+    }
+}
+
+impl core::error::Error for AppendError {}
+
 /// A structural fault in an encoded posting list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

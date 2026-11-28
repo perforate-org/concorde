@@ -51,7 +51,10 @@ mod posting;
 mod topk;
 
 pub use block::{LOGICAL_BLOCK_SIZE, docid_block};
-pub use codec::{FreqVarintReader, VarintReader, encode_freq_varint, encode_varint};
-pub use error::{CorruptPostings, EncodeError};
+pub use codec::{
+    FreqVarintReader, VarintReader, append_freq_varint, append_varint, encode_freq_varint,
+    encode_varint,
+};
+pub use error::{AppendError, CorruptPostings, EncodeError};
 pub use posting::{PlainReader, Posting, PostingReader};
 pub use topk::{Hit, QueryList, TfParts, topk_disjunctive};

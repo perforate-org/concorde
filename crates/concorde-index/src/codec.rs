@@ -20,7 +20,7 @@
 )]
 mod skip;
 
-use crate::error::{CorruptPostings, EncodeError};
+use crate::error::{AppendError, CorruptPostings, EncodeError};
 use crate::posting::{Posting, PostingReader};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -57,6 +57,67 @@ pub fn encode_freq_varint(docids: &[u32], tfs: &[u32]) -> Result<Vec<u8>, Encode
         })?;
         Ok(u8::try_from(tf).unwrap_or(u8::MAX))
     })
+}
+
+/// Appends `docid` to a [`VarintReader`] list, without decoding it.
+///
+/// The result is the list [`encode_varint`] gives for its docids followed by `docid`.
+///
+/// # Errors
+///
+/// [`AppendError`] when `list` is damaged, `docid` does not exceed its last docid, or the
+/// extended list would exceed the layout's 32-bit counts and offsets.
+pub fn append_varint(list: &[u8], docid: u32) -> Result<Vec<u8>, AppendError> {
+    append(list, Layout::DocidsOnly, docid, 1)
+}
+
+/// Appends `docid` with term frequency `tf` to a [`FreqVarintReader`] list, without decoding it.
+///
+/// The result is the list [`encode_freq_varint`] gives for its postings followed by this one. A
+/// frequency above 255 is stored as 255.
+///
+/// # Errors
+///
+/// [`AppendError`] when `list` is damaged, `docid` does not exceed its last docid, or the
+/// extended list would exceed the layout's 32-bit counts and offsets.
+pub fn append_freq_varint(list: &[u8], docid: u32, tf: u32) -> Result<Vec<u8>, AppendError> {
+    append(
+        list,
+        Layout::WithTf,
+        docid,
+        u8::try_from(tf).unwrap_or(u8::MAX),
+    )
+}
+
+/// The payload stays as it is: one posting goes after it, and the header and trailer are
+/// written again from the trailer's own block entries.
+fn append(list: &[u8], layout: Layout, docid: u32, tf: u8) -> Result<Vec<u8>, AppendError> {
+    let count = list
+        .first_chunk::<4>()
+        .map(|&header| u32::from_le_bytes(header))
+        .ok_or(CorruptPostings::Truncated { len: list.len() })?;
+    let (skip, payload_end) = SkipIndex::parse(list, count, layout)?;
+    let (mut skips, last_docid) = skip.resume(list, count)?;
+    let position = usize::try_from(count).map_err(|_| EncodeError::TooLarge)?;
+    let gap = docid
+        .checked_sub(last_docid)
+        .filter(|&gap| gap > 0)
+        .ok_or(EncodeError::NotIncreasing { index: position })?;
+    let extended = count.checked_add(1).ok_or(EncodeError::TooLarge)?;
+    let payload = list
+        .get(4..payload_end)
+        .ok_or(CorruptPostings::TrailerOverlap)?;
+    let mut out = Vec::with_capacity(list.len().saturating_add(18));
+    out.extend_from_slice(&extended.to_le_bytes());
+    out.extend_from_slice(payload);
+    skips.posting(position, out.len(), docid)?;
+    write_leb128(&mut out, gap);
+    match layout {
+        Layout::DocidsOnly => {}
+        Layout::WithTf => out.push(tf),
+    }
+    skips.finish(&mut out, layout)?;
+    Ok(out)
 }
 
 fn encode(
