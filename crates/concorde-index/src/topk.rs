@@ -2,9 +2,9 @@
 //!
 //! The pruning structure follows RISE (MIT, github.com/AngeloSav/rise-rs @ 3b178df): lists kept
 //! sorted by frontier docid, whole-total block-max skipping, and a bounded heap whose top is the
-//! worst kept hit. This module computes no scores: each [`QueryList`] brings a constant weight,
-//! a tf→part table and per-block upper bounds from the layer above, and contributions are summed
-//! as given (saturating at `u32::MAX`).
+//! worst kept hit. This module computes no scores: each [`QueryList`] brings a [`Scorer`] from
+//! the layer above, which weighs its postings and bounds each docid block, and contributions are
+//! summed as given (saturating at `u32::MAX`).
 //!
 //! One round either evaluates the smallest frontier docid (every list sitting on it contributes,
 //! consuming its posting in one [`PostingReader::next_step`]) or, when the heap is full and the
@@ -22,66 +22,43 @@
 use crate::block::{docid_block, next_block_start};
 use crate::error::CorruptPostings;
 use crate::posting::PostingReader;
+use crate::score::Scorer;
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::{Ordering, Reverse};
-use core::fmt;
 
-/// The contribution of a posting by its term frequency, built by the scoring layer. Lists that
-/// store no frequencies report tf 1.
-#[derive(Clone, PartialEq, Eq)]
-pub struct TfParts([u32; 256]);
-
-impl TfParts {
-    /// A table whose entry `tf` is the part a posting of that frequency adds.
-    #[must_use]
-    pub const fn new(parts: [u32; 256]) -> Self {
-        Self(parts)
-    }
-
-    /// The part a posting of frequency `tf` adds.
-    #[must_use]
-    pub fn part(&self, tf: u8) -> u32 {
-        self.0.get(usize::from(tf)).copied().unwrap_or(0)
-    }
-}
-
-impl fmt::Debug for TfParts {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TfParts").finish_non_exhaustive()
-    }
-}
-
-/// One term of a disjunctive query: its postings and what each contributes.
+/// One term of a disjunctive query: its postings and the [`Scorer`] that weighs them.
 #[derive(Debug)]
-pub struct QueryList<'a, R> {
+pub struct QueryList<R, S> {
     reader: R,
-    weight: u32,
-    block_bounds: &'a [u32],
-    tf_parts: &'a TfParts,
+    scorer: S,
     /// The reader's frontier, cached so sorting never calls the reader.
     frontier: Option<u32>,
+    /// The scorer's bound for the frontier's docid block, refreshed when the block changes so
+    /// a scorer that computes its bounds pays once per block, not once per round.
+    bound: FrontierBound,
 }
 
-impl<'a, R: PostingReader> QueryList<'a, R> {
-    /// A list whose postings each contribute `weight` plus `tf_parts`' entry for their tf.
-    ///
-    /// `block_bounds[b]` bounds the contribution of any posting in docid block `b`
-    /// ([`docid_block`](crate::docid_block())); a block past the table's end is unbounded, which
-    /// only disables pruning there.
+/// The block-max bound of a list's frontier block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrontierBound {
+    block: usize,
+    bound: u32,
+}
+
+impl<R: PostingReader, S: Scorer> QueryList<R, S> {
+    /// A list whose postings `scorer` weighs.
     #[must_use]
-    pub const fn new(
-        reader: R,
-        weight: u32,
-        block_bounds: &'a [u32],
-        tf_parts: &'a TfParts,
-    ) -> Self {
+    pub const fn new(reader: R, scorer: S) -> Self {
         Self {
             reader,
-            weight,
-            block_bounds,
-            tf_parts,
+            scorer,
             frontier: None,
+            // No block yet: the first refresh computes the real bound.
+            bound: FrontierBound {
+                block: usize::MAX,
+                bound: u32::MAX,
+            },
         }
     }
 
@@ -109,33 +86,47 @@ impl<'a, R: PostingReader> QueryList<'a, R> {
 
     #[inline(always)]
     fn refresh(&mut self) -> Result<(), CorruptPostings> {
-        self.frontier = self.reader.peek()?;
+        let frontier = self.reader.peek()?;
+        self.set_frontier(frontier);
         Ok(())
     }
 
-    /// The bound on any contribution in `docid`'s block.
+    /// Records the reader's new frontier and, on entering a new block, that block's bound.
     #[inline(always)]
-    fn bound_at(&self, docid: u32) -> u32 {
-        self.block_bounds
-            .get(docid_block(docid))
-            .copied()
-            .unwrap_or(u32::MAX)
+    fn set_frontier(&mut self, frontier: Option<u32>) {
+        self.frontier = frontier;
+        if let Some(docid) = frontier {
+            let block = docid_block(docid);
+            if block != self.bound.block {
+                self.bound = FrontierBound {
+                    block,
+                    bound: self.scorer.block_bound(block),
+                };
+            }
+        }
+    }
+
+    /// The bound on any contribution in the frontier's block.
+    #[inline(always)]
+    const fn frontier_bound(&self) -> u32 {
+        self.bound.bound
     }
 
     /// Consumes the frontier posting and returns its contribution.
     #[inline(always)]
     fn take(&mut self) -> Result<u32, CorruptPostings> {
-        let part = self
+        let score = self
             .reader
             .next_step()?
-            .map_or(0, |posting| self.tf_parts.part(posting.tf()));
+            .map_or(0, |posting| self.scorer.score(posting));
         self.refresh()?;
-        Ok(self.weight.saturating_add(part))
+        Ok(score)
     }
 
     #[inline(always)]
     fn skip_to(&mut self, target: u32) -> Result<(), CorruptPostings> {
-        self.frontier = self.reader.advance(target)?;
+        let frontier = self.reader.advance(target)?;
+        self.set_frontier(frontier);
         Ok(())
     }
 }
@@ -181,8 +172,8 @@ impl PartialOrd for Hit {
 /// # Errors
 ///
 /// [`CorruptPostings`] when a list cannot be decoded.
-pub fn topk_disjunctive<R: PostingReader>(
-    lists: &mut [QueryList<'_, R>],
+pub fn topk_disjunctive<R: PostingReader, S: Scorer>(
+    lists: &mut [QueryList<R, S>],
     k: usize,
 ) -> Result<Vec<Hit>, CorruptPostings> {
     if k == 0 {
@@ -257,8 +248,8 @@ enum Round {
 /// Skips every list of `active` to the earliest next block start when no document before it
 /// can meet `threshold`.
 #[inline(always)]
-fn prune<R: PostingReader>(
-    active: &mut [QueryList<'_, R>],
+fn prune<R: PostingReader, S: Scorer>(
+    active: &mut [QueryList<R, S>],
     threshold: Threshold,
 ) -> Result<Round, CorruptPostings> {
     let required = match threshold {
@@ -281,11 +272,11 @@ fn prune<R: PostingReader>(
 
 /// Whether the frontier-block bounds of `active` can sum to `required`.
 #[inline(always)]
-fn can_reach<R: PostingReader>(active: &[QueryList<'_, R>], required: u32) -> bool {
+fn can_reach<R: PostingReader, S: Scorer>(active: &[QueryList<R, S>], required: u32) -> bool {
     let mut total = 0u32;
     for list in active {
-        if let Some(frontier) = list.frontier() {
-            total = total.saturating_add(list.bound_at(frontier));
+        if list.frontier().is_some() {
+            total = total.saturating_add(list.frontier_bound());
         }
         if total >= required {
             return true;
@@ -297,8 +288,8 @@ fn can_reach<R: PostingReader>(active: &[QueryList<'_, R>], required: u32) -> bo
 /// Scores the smallest frontier docid of `active` (sorted, all live), consuming the postings of
 /// every list sitting on it.
 #[inline(always)]
-fn evaluate<R: PostingReader>(
-    active: &mut [QueryList<'_, R>],
+fn evaluate<R: PostingReader, S: Scorer>(
+    active: &mut [QueryList<R, S>],
 ) -> Result<Option<Hit>, CorruptPostings> {
     let Some(docid) = active.first().and_then(QueryList::frontier) else {
         return Ok(None);
@@ -328,7 +319,7 @@ fn admit(heap: &mut BinaryHeap<Reverse<Hit>>, k: usize, hit: Hit) {
 /// Restores ascending frontier order (exhausted lists first) with one stable insertion pass:
 /// after every round the lists are nearly sorted, so the pass is close to linear.
 #[inline(always)]
-fn sort_by_frontier<R: PostingReader>(lists: &mut [QueryList<'_, R>]) {
+fn sort_by_frontier<R: PostingReader, S: Scorer>(lists: &mut [QueryList<R, S>]) {
     for i in 1..lists.len() {
         let mut j = i;
         while let Some(before) = j.checked_sub(1)
@@ -342,7 +333,7 @@ fn sort_by_frontier<R: PostingReader>(lists: &mut [QueryList<'_, R>]) {
 
 /// The frontier of list `index` as a sort key: exhausted is 0, docid `d` is `d + 1`.
 #[inline(always)]
-fn sort_key<R: PostingReader>(lists: &[QueryList<'_, R>], index: usize) -> u64 {
+fn sort_key<R: PostingReader, S: Scorer>(lists: &[QueryList<R, S>], index: usize) -> u64 {
     lists
         .get(index)
         .and_then(QueryList::frontier)

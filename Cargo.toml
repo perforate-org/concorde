@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/concorde-index", "crates/concorde-eval"]
+members = ["crates/concorde-index", "crates/concorde-rank", "crates/concorde-eval"]
 
 [workspace.package]
 version = "0.1.0"

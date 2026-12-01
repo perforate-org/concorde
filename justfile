@@ -1,6 +1,7 @@
-# Gates for the workspace: `concorde-index` and the `concorde-eval` harness.
+# Gates for the workspace: `concorde-index`, `concorde-rank` and the `concorde-eval` harness.
 
-crate := "concorde-index"
+# The library crates; proofs and mutation testing cover these, not the harness.
+libs := "-p concorde-index -p concorde-rank"
 
 # Every gate; CI and pre-commit run this.
 gate: fmt clippy test doc deslop smells
@@ -18,8 +19,7 @@ doc:
 # Architecture: modules depend one way, stay deep, and keep their fields to themselves
 # (deslop-please: `cargo install deslop-please`).
 deslop:
-    deslop-please {{crate}} --all-features
-    deslop-please concorde-eval --all-features
+    deslop-please --all-features
 
 # Includes the public API snapshot (`tests/public_api.rs`).
 test:
@@ -38,13 +38,13 @@ eval *args:
 # Proofs over every input of the decoders (`#[cfg(kani)] mod proofs`). Needs Kani
 # (`cargo install --locked kani-verifier && cargo kani setup`).
 kani:
-    cargo kani -p {{crate}}
+    cargo kani {{libs}}
 
 # Every surviving mutant is a test the suite is missing.
 # A timed-out mutant hung the suite, so the tests noticed it: only a missed one (exit 2) fails.
 mutants:
     #!/usr/bin/env bash
-    cargo mutants -p {{crate}} --test-tool cargo || [ $? -eq 3 ]
+    cargo mutants {{libs}} --test-tool cargo || [ $? -eq 3 ]
 
 # Duplication and complexity (thresholds in `.qlty/qlty.toml`). `qlty smells` exits 0 even with
 # findings, so the gate counts the SARIF results and prints them before failing.
@@ -63,6 +63,6 @@ smells:
 hooks:
     git config core.hooksPath .githooks
 
-# Regenerate `tests/public-api.txt` after a deliberate API change; review the diff.
+# Regenerate every crate's `tests/public-api.txt` after a deliberate API change; review the diff.
 bless-api:
-    UPDATE_EXPECT=1 cargo test -p {{crate}} --test public_api
+    UPDATE_EXPECT=1 cargo test --workspace --test public_api

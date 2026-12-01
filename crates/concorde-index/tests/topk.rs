@@ -9,7 +9,7 @@
 )]
 
 use concorde_index::{
-    CorruptPostings, FreqVarintReader, Hit, Posting, PostingReader, QueryList, TfParts,
+    CorruptPostings, FreqVarintReader, Hit, Posting, PostingReader, QueryList, TfParts, TfScorer,
     docid_block, encode_freq_varint, topk_disjunctive,
 };
 use proptest::prelude::*;
@@ -125,7 +125,7 @@ fn drive(terms: &[Term], parts: &TfParts, k: usize, bounds: Bounds) -> (Vec<(u32
                 inner: FreqVarintReader::new(bytes).unwrap(),
                 consumed: 0,
             };
-            QueryList::new(reader, term.weight, table, parts)
+            QueryList::new(reader, TfScorer::new(term.weight, parts, table))
         })
         .collect();
     let hits = topk_disjunctive(&mut lists, k).unwrap();
@@ -199,7 +199,7 @@ fn edge_cases() {
     let parts = identity();
     let terms = [term(vec![1, 2], 1, 1)];
     assert_eq!(drive(&terms, &parts, 0, Bounds::Tight).0, []);
-    let mut none: Vec<QueryList<'_, FreqVarintReader<'_>>> = Vec::new();
+    let mut none: Vec<QueryList<FreqVarintReader<'_>, TfScorer<'_>>> = Vec::new();
     assert_eq!(topk_disjunctive(&mut none, 3).unwrap(), Vec::<Hit>::new());
     // Saturated scores: nothing beats a full heap of u32::MAX, and the scan stops early.
     let terms = [
@@ -227,9 +227,7 @@ fn hits_order_by_score_then_lower_docid() {
     let hits = topk_disjunctive(
         &mut [QueryList::new(
             FreqVarintReader::new(&encode_freq_varint(&[4, 9], &[3, 7]).unwrap()).unwrap(),
-            0,
-            &[],
-            &parts,
+            TfScorer::new(0, &parts, &[]),
         )],
         2,
     )
@@ -247,9 +245,7 @@ fn damaged_lists_are_errors() {
     bytes[6] = 0; // the second gap
     let mut lists = [QueryList::new(
         FreqVarintReader::new(&bytes).unwrap(),
-        1,
-        &[],
-        &parts,
+        TfScorer::new(1, &parts, &[]),
     )];
     assert_eq!(
         topk_disjunctive(&mut lists, 5),

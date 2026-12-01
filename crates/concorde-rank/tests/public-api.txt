@@ -1,0 +1,71 @@
+pub mod concorde_rank
+pub struct concorde_rank::B(_)
+impl concorde_rank::B
+pub const fn concorde_rank::B::from_thousandths(u32) -> core::option::Option<Self>
+pub const fn concorde_rank::B::thousandths(self) -> u32
+pub struct concorde_rank::Bm25
+impl concorde_rank::Bm25
+pub fn concorde_rank::Bm25::new(concorde_rank::Bm25Params, concorde_rank::CollectionStats) -> Self
+pub fn concorde_rank::Bm25::term<'a>(&'a self, u64, concorde_rank::Norms<'a>, concorde_rank::Impacts<'a>) -> concorde_rank::Bm25Term<'a>
+pub struct concorde_rank::Bm25Params
+impl concorde_rank::Bm25Params
+pub const fn concorde_rank::Bm25Params::b(self) -> concorde_rank::B
+pub const fn concorde_rank::Bm25Params::k1(self) -> concorde_rank::K1
+pub const fn concorde_rank::Bm25Params::new(concorde_rank::K1, concorde_rank::B) -> Self
+impl core::default::Default for concorde_rank::Bm25Params
+pub fn concorde_rank::Bm25Params::default() -> Self
+pub struct concorde_rank::Bm25Term<'a>
+impl concorde_rank::Bm25Term<'_>
+pub const fn concorde_rank::Bm25Term<'_>::weight(&self) -> u32
+impl concorde_index::score::Scorer for concorde_rank::Bm25Term<'_>
+pub fn concorde_rank::Bm25Term<'_>::block_bound(&self, usize) -> u32
+pub fn concorde_rank::Bm25Term<'_>::score(&self, concorde_index::posting::Posting) -> u32
+pub struct concorde_rank::CollectionStats
+impl concorde_rank::CollectionStats
+pub fn concorde_rank::CollectionStats::add_doc(&mut self, u32)
+pub const fn concorde_rank::CollectionStats::docs(self) -> u64
+pub const fn concorde_rank::CollectionStats::merge(self, Self) -> Self
+pub const fn concorde_rank::CollectionStats::new(u64, u64) -> Self
+pub fn concorde_rank::CollectionStats::remove_doc(&mut self, u32)
+pub const fn concorde_rank::CollectionStats::total_len(self) -> u64
+pub struct concorde_rank::CorruptImpacts
+impl concorde_rank::CorruptImpacts
+pub const fn concorde_rank::CorruptImpacts::bytes(self) -> usize
+impl core::error::Error for concorde_rank::CorruptImpacts
+impl core::fmt::Display for concorde_rank::CorruptImpacts
+pub fn concorde_rank::CorruptImpacts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct concorde_rank::FieldNorm(_)
+impl concorde_rank::FieldNorm
+pub const concorde_rank::FieldNorm::LONGEST: Self
+pub const concorde_rank::FieldNorm::SHORTEST: Self
+pub const fn concorde_rank::FieldNorm::from_byte(u8) -> Self
+pub fn concorde_rank::FieldNorm::from_len(u32) -> Self
+pub const fn concorde_rank::FieldNorm::is_empty(self) -> bool
+pub fn concorde_rank::FieldNorm::len(self) -> u32
+pub const fn concorde_rank::FieldNorm::to_byte(self) -> u8
+impl core::fmt::Debug for concorde_rank::FieldNorm
+pub fn concorde_rank::FieldNorm::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct concorde_rank::Impact
+impl concorde_rank::Impact
+pub const fn concorde_rank::Impact::max_tf(self) -> u8
+pub const fn concorde_rank::Impact::min_norm(self) -> concorde_rank::FieldNorm
+pub struct concorde_rank::Impacts<'a>
+impl<'a> concorde_rank::Impacts<'a>
+pub fn concorde_rank::Impacts<'a>::get(self, usize) -> core::option::Option<concorde_rank::Impact>
+pub const fn concorde_rank::Impacts<'a>::new(&'a [u8]) -> core::result::Result<Self, concorde_rank::CorruptImpacts>
+pub struct concorde_rank::ImpactsBuf
+impl concorde_rank::ImpactsBuf
+pub fn concorde_rank::ImpactsBuf::as_bytes(&self) -> &[u8]
+pub fn concorde_rank::ImpactsBuf::from_bytes(alloc::vec::Vec<u8>) -> core::result::Result<Self, concorde_rank::CorruptImpacts>
+pub fn concorde_rank::ImpactsBuf::impacts(&self) -> concorde_rank::Impacts<'_>
+pub const fn concorde_rank::ImpactsBuf::new() -> Self
+pub fn concorde_rank::ImpactsBuf::record(&mut self, u32, u8, concorde_rank::FieldNorm)
+pub struct concorde_rank::K1(_)
+impl concorde_rank::K1
+pub const fn concorde_rank::K1::from_thousandths(u32) -> Self
+pub const fn concorde_rank::K1::thousandths(self) -> u32
+pub struct concorde_rank::Norms<'a>
+impl<'a> concorde_rank::Norms<'a>
+pub fn concorde_rank::Norms<'a>::get(self, u32) -> concorde_rank::FieldNorm
+pub const fn concorde_rank::Norms<'a>::new(&'a [u8]) -> Self
+pub const concorde_rank::SCORE_SCALE: u32

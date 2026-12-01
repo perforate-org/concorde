@@ -12,7 +12,7 @@ use crate::error::EvalError;
 use crate::retriever::{Footprint, Retriever};
 use crate::scoring::{CollectionStats, Scoring};
 use concorde_index::{
-    FreqVarintReader, QueryList, docid_block, encode_freq_varint, topk_disjunctive,
+    FreqVarintReader, QueryList, TfScorer, docid_block, encode_freq_varint, topk_disjunctive,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -101,7 +101,10 @@ impl<A: Analyzer, S: Scoring> Retriever for ConcordeIndex<A, S> {
         let mut lists = Vec::with_capacity(opened.len());
         for (list, plan, bounds) in &opened {
             let reader = FreqVarintReader::new(&list.postings).map_err(engine)?;
-            lists.push(QueryList::new(reader, plan.weight(), bounds, plan.parts()));
+            lists.push(QueryList::new(
+                reader,
+                TfScorer::new(plan.weight(), plan.parts(), bounds),
+            ));
         }
         Ok(topk_disjunctive(&mut lists, k)
             .map_err(engine)?
