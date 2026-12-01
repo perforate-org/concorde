@@ -47,8 +47,13 @@ impl core::fmt::Debug for concorde_rank::FieldNorm
 pub fn concorde_rank::FieldNorm::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct concorde_rank::Impact
 impl concorde_rank::Impact
+pub const concorde_rank::Impact::BYTES: usize
+pub const concorde_rank::Impact::EMPTY: Self
+pub fn concorde_rank::Impact::covering(self, u8, concorde_rank::FieldNorm) -> Self
+pub const fn concorde_rank::Impact::from_bytes([u8; 2]) -> Self
 pub const fn concorde_rank::Impact::max_tf(self) -> u8
 pub const fn concorde_rank::Impact::min_norm(self) -> concorde_rank::FieldNorm
+pub const fn concorde_rank::Impact::to_bytes(self) -> [u8; 2]
 pub struct concorde_rank::Impacts<'a>
 impl<'a> concorde_rank::Impacts<'a>
 pub fn concorde_rank::Impacts<'a>::get(self, usize) -> core::option::Option<concorde_rank::Impact>
