@@ -12,8 +12,9 @@ use crate::dataset::Document;
 use crate::error::EvalError;
 use crate::inverted::{distinct_units, engine, footprint, invert, too_large};
 use crate::retriever::{Footprint, Retriever};
+use crate::scoring::saturating_from_real;
 use concorde_index::{FreqVarintReader, QueryList, encode_freq_varint, topk_disjunctive};
-use concorde_rank::{Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, ImpactsBuf, Norms};
+use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, FieldNorm, ImpactsBuf, K1, Norms};
 use std::collections::HashMap;
 
 /// One term's stored list.
@@ -23,8 +24,8 @@ struct RankList {
     document_frequency: u32,
     /// `encode_freq_varint` bytes with raw term frequencies.
     postings: Vec<u8>,
-    /// The term's `ImpactsBuf` bytes.
-    impacts: Vec<u8>,
+    /// Per-block `(max tf, min norm)`.
+    impacts: ImpactsBuf,
 }
 
 /// An in-memory index ranked by `concorde-rank`'s BM25, analyzed by `A`.
@@ -32,41 +33,56 @@ struct RankList {
 pub struct RankIndex<A> {
     analyzer: A,
     params: Bm25Params,
+    /// `(k1, b)` as given, for the name.
+    given: (f64, f64),
     terms: HashMap<String, RankList>,
     norms: Vec<u8>,
     stats: CollectionStats,
 }
 
 impl<A: Analyzer> RankIndex<A> {
-    /// An empty index ranking with `params`.
-    #[must_use]
-    pub fn new(analyzer: A, params: Bm25Params) -> Self {
-        Self {
+    /// An empty index ranking with saturation `k1` and length normalization `b`, kept to
+    /// thousandths as `concorde-rank` stores them.
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::Engine`] when `b` is outside `0..=1`.
+    pub fn new(analyzer: A, k1: f64, b: f64) -> Result<Self, EvalError> {
+        let b_param = B::from_thousandths(thousandths(b))
+            .ok_or_else(|| EvalError::Engine(format!("b = {b} is outside 0..=1")))?;
+        Ok(Self {
             analyzer,
-            params,
+            params: Bm25Params::new(K1::from_thousandths(thousandths(k1)), b_param),
+            given: (k1, b),
             terms: HashMap::new(),
             norms: Vec::new(),
             stats: CollectionStats::default(),
-        }
-    }
-
-    /// Encodes one term's ascending `(docid, tf)` postings and their impacts.
-    fn encode(&self, postings: &[(u32, u32)]) -> Result<RankList, EvalError> {
-        let mut impacts = ImpactsBuf::new();
-        let (docids, tfs): (Vec<u32>, Vec<u32>) = postings.iter().copied().unzip();
-        for &(docid, tf) in postings {
-            let norm = usize::try_from(docid)
-                .ok()
-                .and_then(|at| self.norms.get(at))
-                .map_or(FieldNorm::LONGEST, |&byte| FieldNorm::from_byte(byte));
-            impacts.record(docid, u8::try_from(tf).unwrap_or(u8::MAX), norm);
-        }
-        Ok(RankList {
-            document_frequency: u32::try_from(postings.len()).map_err(|_| too_large("term"))?,
-            postings: encode_freq_varint(&docids, &tfs).map_err(engine)?,
-            impacts: impacts.as_bytes().to_vec(),
         })
     }
+}
+
+/// Encodes one term's ascending `(docid, tf)` postings and their impacts; `lengths` are the
+/// documents' lengths by docid.
+fn encode(postings: &[(u32, u32)], lengths: &[u32]) -> Result<RankList, EvalError> {
+    let mut impacts = ImpactsBuf::new();
+    let (docids, tfs): (Vec<u32>, Vec<u32>) = postings.iter().copied().unzip();
+    for &(docid, tf) in postings {
+        let length = usize::try_from(docid)
+            .ok()
+            .and_then(|at| lengths.get(at))
+            .copied()
+            .unwrap_or(u32::MAX);
+        impacts.record(
+            docid,
+            u8::try_from(tf).unwrap_or(u8::MAX),
+            FieldNorm::from_len(length),
+        );
+    }
+    Ok(RankList {
+        document_frequency: u32::try_from(postings.len()).map_err(|_| too_large("term"))?,
+        postings: encode_freq_varint(&docids, &tfs).map_err(engine)?,
+        impacts,
+    })
 }
 
 impl<A: Analyzer> Retriever for RankIndex<A> {
@@ -74,8 +90,8 @@ impl<A: Analyzer> Retriever for RankIndex<A> {
         format!(
             "concorde/{}/rank-bm25(k1={},b={})",
             self.analyzer.name(),
-            thousandths(self.params.k1().thousandths()),
-            thousandths(self.params.b().thousandths()),
+            self.given.0,
+            self.given.1,
         )
     }
 
@@ -92,7 +108,7 @@ impl<A: Analyzer> Retriever for RankIndex<A> {
         self.stats = stats;
         self.terms = pending
             .into_iter()
-            .map(|(unit, postings)| Ok((unit, self.encode(&postings)?)))
+            .map(|(unit, postings)| Ok((unit, encode(&postings, &lengths)?)))
             .collect::<Result<_, EvalError>>()?;
         Ok(())
     }
@@ -105,11 +121,10 @@ impl<A: Analyzer> Retriever for RankIndex<A> {
             let Some(list) = self.terms.get(&unit) else {
                 continue;
             };
-            let impacts = Impacts::new(&list.impacts).map_err(engine)?;
             let term = bm25.term(
                 u64::from(list.document_frequency),
                 Norms::new(&self.norms),
-                impacts,
+                list.impacts.impacts(),
             );
             let reader = FreqVarintReader::new(&list.postings).map_err(engine)?;
             lists.push(QueryList::new(reader, term));
@@ -128,7 +143,7 @@ impl<A: Analyzer> Retriever for RankIndex<A> {
                     unit.as_str(),
                     list.document_frequency,
                     list.postings.len(),
-                    list.impacts.len(),
+                    list.impacts.as_bytes().len(),
                 )
             }),
             self.norms.len(),
@@ -136,16 +151,9 @@ impl<A: Analyzer> Retriever for RankIndex<A> {
     }
 }
 
-/// A parameter in thousandths as a decimal, for names.
-fn thousandths(value: u32) -> String {
-    let (whole, fraction) = (
-        value.checked_div(1000).unwrap_or(0),
-        value.checked_rem(1000).unwrap_or(0),
-    );
-    format!("{whole}.{fraction:03}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_owned()
+/// A real parameter in thousandths, rounded; negative values and NaN are zero.
+fn thousandths(x: f64) -> u32 {
+    saturating_from_real((x * 1000.0).round())
 }
 
 #[cfg(test)]
@@ -162,7 +170,7 @@ mod tests {
             "common",
             "rare common filler filler filler filler filler filler",
         ]);
-        let mut index = RankIndex::new(SimpleAnalyzer::new(), Bm25Params::default());
+        let mut index = RankIndex::new(SimpleAnalyzer::new(), 1.2, 0.75).unwrap();
         index.index(&corpus).unwrap();
         assert_eq!(index.search("common rare", 2).unwrap(), [0, 3]);
         assert_eq!(index.search("absent", 2).unwrap(), Vec::<u32>::new());
@@ -170,7 +178,7 @@ mod tests {
 
     #[test]
     fn names_its_parameters_and_counts_norms() {
-        let mut index = RankIndex::new(SimpleAnalyzer::new(), Bm25Params::default());
+        let mut index = RankIndex::new(SimpleAnalyzer::new(), 1.2, 0.75).unwrap();
         assert_eq!(index.name(), "concorde/simple/rank-bm25(k1=1.2,b=0.75)");
         index.index(&docs(&["a b", "b"])).unwrap();
         let footprint = index.footprint();

@@ -14,7 +14,7 @@ use concorde_eval::{
 };
 use concorde_index::{Posting, Scorer};
 use concorde_rank::{
-    Bm25 as RankBm25, Bm25Params, CollectionStats as RankStats, FieldNorm, ImpactsBuf, Norms,
+    B, Bm25 as RankBm25, Bm25Params, CollectionStats as RankStats, FieldNorm, ImpactsBuf, K1, Norms,
 };
 use proptest::prelude::*;
 use std::collections::HashMap;
@@ -76,7 +76,7 @@ fn evaluates_both_scorings_and_reports_them() {
     let mut engines: [Box<dyn Retriever>; 3] = [
         Box::new(ConcordeIndex::new(SimpleAnalyzer::new(), TfSum::new())),
         Box::new(ConcordeIndex::new(SimpleAnalyzer::new(), Bm25::default())),
-        Box::new(RankIndex::new(SimpleAnalyzer::new(), Bm25Params::default())),
+        Box::new(RankIndex::new(SimpleAnalyzer::new(), 1.2, 0.75).unwrap()),
     ];
     for engine in &mut engines {
         let run = evaluate(&dataset, engine.as_mut(), &RunConfig::with_passes(2)).unwrap();
@@ -165,7 +165,11 @@ fn exhaustive_rank(documents: &[Document], query: &str, k: usize) -> Vec<u32> {
             FieldNorm::from_len(length).to_byte()
         })
         .collect();
-    let bm25 = RankBm25::new(Bm25Params::default(), stats);
+    let params = Bm25Params::new(
+        K1::from_thousandths(1200),
+        B::from_thousandths(750).unwrap(),
+    );
+    let bm25 = RankBm25::new(params, stats);
     // Scoring a posting reads no impacts; they only bound blocks.
     let impacts = ImpactsBuf::new();
     brute_force(&analyzed, query, k, |_, df, ordinal, tf| {
@@ -206,7 +210,7 @@ proptest! {
         bm25.index(&documents).unwrap();
         prop_assert_eq!(bm25.search(&query, k).unwrap(), exhaustive(&Bm25::default(), &documents, &query, k));
 
-        let mut rank = RankIndex::new(SimpleAnalyzer::new(), Bm25Params::default());
+        let mut rank = RankIndex::new(SimpleAnalyzer::new(), 1.2, 0.75).unwrap();
         rank.index(&documents).unwrap();
         prop_assert_eq!(rank.search(&query, k).unwrap(), exhaustive_rank(&documents, &query, k));
     }

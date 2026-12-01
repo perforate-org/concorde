@@ -17,7 +17,6 @@ use concorde_eval::{
     Bm25, ConcordeIndex, Dataset, EvalError, RankIndex, Report, Retriever, RunConfig,
     SimpleAnalyzer, TfSum, evaluate,
 };
-use concorde_rank::{B, Bm25Params, K1};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -109,33 +108,14 @@ fn run(args: &Args) -> Result<Report, EvalError> {
                     SimpleAnalyzer::new(),
                     Bm25::new(args.k1, args.b),
                 )),
-                ScoringChoice::RankBm25 => Box::new(RankIndex::new(
-                    SimpleAnalyzer::new(),
-                    rank_params(args.k1, args.b)?,
-                )),
+                ScoringChoice::RankBm25 => {
+                    Box::new(RankIndex::new(SimpleAnalyzer::new(), args.k1, args.b)?)
+                }
             };
             report.push(evaluate(&dataset, engine.as_mut(), &config)?);
         }
     }
     Ok(report)
-}
-
-/// `concorde-rank` parameters in thousandths from the command line's reals.
-fn rank_params(k1: f64, b: f64) -> Result<Bm25Params, EvalError> {
-    let b = B::from_thousandths(thousandths(b))
-        .ok_or_else(|| EvalError::Engine(format!("b = {b} is outside 0..=1")))?;
-    Ok(Bm25Params::new(K1::from_thousandths(thousandths(k1)), b))
-}
-
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::float_arithmetic,
-    reason = "a float-to-int `as` saturates and maps NaN to zero, which is the intent"
-)]
-fn thousandths(x: f64) -> u32 {
-    (x * 1000.0).round() as u32
 }
 
 fn main() -> ExitCode {
