@@ -1,0 +1,165 @@
+//! The harness end to end: dataset loading, and the reference engine against an exhaustive
+//! model of the same scoring.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers over small known inputs; a broken helper should fail the test"
+)]
+
+use concorde_eval::{
+    Analyzer, Bm25, CollectionStats, ConcordeIndex, Dataset, Document, EvalError, Report,
+    Retriever, RunConfig, Scoring, SimpleAnalyzer, TfSum, evaluate,
+};
+use proptest::prelude::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+fn mini() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mini"))
+}
+
+#[test]
+fn loads_only_judged_queries_and_known_documents() {
+    let dataset = Dataset::load_beir(mini(), "test").unwrap();
+    assert_eq!(dataset.name(), "mini");
+    assert_eq!(dataset.documents().len(), 10);
+    assert_eq!(
+        dataset.documents()[0].text().lines().next(),
+        Some("Rust ownership")
+    );
+    // q6 has no judgments; q5's second judgment names a document outside the corpus; q2's
+    // grade-0 judgment is not relevant.
+    let ids: Vec<&str> = dataset
+        .queries()
+        .iter()
+        .map(concorde_eval::JudgedQuery::id)
+        .collect();
+    assert_eq!(ids, ["q1", "q2", "q3", "q4", "q5"]);
+    assert_eq!(dataset.queries()[1].relevant(), [(3, 2), (6, 1)]);
+    assert_eq!(dataset.queries()[4].relevant(), [(7, 1)]);
+}
+
+#[test]
+fn a_missing_split_is_an_io_error_and_a_bad_line_names_its_place() {
+    assert!(matches!(
+        Dataset::load_beir(mini(), "dev"),
+        Err(EvalError::Io { .. })
+    ));
+
+    let dir = std::env::temp_dir().join(format!("concorde-eval-bad-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("qrels")).unwrap();
+    std::fs::write(
+        dir.join("corpus.jsonl"),
+        "{\"_id\": \"d\", \"text\": \"x\"}\nnot json\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("queries.jsonl"), "").unwrap();
+    std::fs::write(dir.join("qrels/test.tsv"), "").unwrap();
+    let error = Dataset::load_beir(&dir, "test").unwrap_err();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        matches!(error, EvalError::Format { line: 2, .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn evaluates_both_scorings_and_reports_them() {
+    let dataset = Dataset::load_beir(mini(), "test").unwrap();
+    let mut report = Report::new();
+    let mut engines: [Box<dyn Retriever>; 2] = [
+        Box::new(ConcordeIndex::new(SimpleAnalyzer::new(), TfSum::new())),
+        Box::new(ConcordeIndex::new(SimpleAnalyzer::new(), Bm25::default())),
+    ];
+    for engine in &mut engines {
+        let run = evaluate(&dataset, engine.as_mut(), &RunConfig::with_passes(2)).unwrap();
+        assert_eq!(run.queries(), 5);
+        assert!(run.quality().ndcg_at_10() > 0.5, "{run:?}");
+        assert!(run.footprint().postings_bytes() > 0);
+        report.push(run);
+    }
+    let markdown = report.to_markdown();
+    assert!(
+        markdown.contains("| concorde/simple/tf-sum |"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("### Across datasets"));
+    let json: serde_json::Value = serde_json::from_str(&report.to_json().unwrap()).unwrap();
+    assert_eq!(json["runs"].as_array().map(Vec::len), Some(2));
+}
+
+/// The ranking `scoring` defines, computed by brute force: every document's summed
+/// contribution, best first by (score desc, ordinal asc), zero scores dropped.
+fn exhaustive(scoring: &impl Scoring, documents: &[Document], query: &str, k: usize) -> Vec<u32> {
+    let analyzed: Vec<Vec<String>> = documents
+        .iter()
+        .map(|d| SimpleAnalyzer::new().analyze(d.text()))
+        .collect();
+    let lengths: Vec<u32> = analyzed
+        .iter()
+        .map(|units| u32::try_from(units.len()).unwrap())
+        .collect();
+    let stats = CollectionStats::of_lengths(&lengths);
+    let mut terms: Vec<String> = SimpleAnalyzer::new().analyze(query);
+    terms.sort();
+    terms.dedup();
+    let mut scores: HashMap<u32, u32> = HashMap::new();
+    for term in &terms {
+        let df = analyzed.iter().filter(|units| units.contains(term)).count();
+        if df == 0 {
+            continue;
+        }
+        let plan = scoring.term_plan(u32::try_from(df).unwrap(), &stats);
+        for (units, ordinal) in analyzed.iter().zip(0_u32..) {
+            let tf = units.iter().filter(|unit| *unit == term).count();
+            if tf > 0 {
+                let length = u32::try_from(units.len()).unwrap();
+                let value = scoring.posting_value(u32::try_from(tf).unwrap(), length, &stats);
+                // The driver saturates its sums; so does the model.
+                let score = scores.entry(ordinal).or_insert(0);
+                *score = score.saturating_add(plan.bound(value));
+            }
+        }
+    }
+    let mut ranked: Vec<(u32, u32)> = scores.into_iter().filter(|&(_, s)| s > 0).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked
+        .into_iter()
+        .take(k)
+        .map(|(ordinal, _)| ordinal)
+        .collect()
+}
+
+fn corpus() -> impl Strategy<Value = Vec<Document>> {
+    let word = prop::sample::select(vec!["alpha", "beta", "gamma", "delta", "検索", "索引", "x"]);
+    prop::collection::vec(prop::collection::vec(word, 1..12), 1..400).prop_map(|docs| {
+        docs.into_iter()
+            .enumerate()
+            .map(|(i, words)| Document::new(i.to_string(), words.join(" ")))
+            .collect()
+    })
+}
+
+fn query() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop::sample::select(vec![
+            "alpha", "beta", "gamma", "delta", "検索", "索引", "zeta",
+        ]),
+        1..4,
+    )
+    .prop_map(|words| words.join(" "))
+}
+
+proptest! {
+    // Block-max pruning must never change the ranking a scoring defines.
+    #[test]
+    fn engine_matches_exhaustive_scoring(documents in corpus(), query in query(), k in 1_usize..20) {
+        let mut tf_sum = ConcordeIndex::new(SimpleAnalyzer::new(), TfSum::new());
+        tf_sum.index(&documents).unwrap();
+        prop_assert_eq!(tf_sum.search(&query, k).unwrap(), exhaustive(&TfSum::new(), &documents, &query, k));
+
+        let mut bm25 = ConcordeIndex::new(SimpleAnalyzer::new(), Bm25::default());
+        bm25.index(&documents).unwrap();
+        prop_assert_eq!(bm25.search(&query, k).unwrap(), exhaustive(&Bm25::default(), &documents, &query, k));
+    }
+}
