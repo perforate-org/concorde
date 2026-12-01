@@ -198,7 +198,7 @@ mod tests {
             .unwrap();
         // doc 0: (1+2)+(1+1) = 5, doc 3: 1+3 = 4, doc 1: 1+1 = 2.
         assert_eq!(index.search("rust db", 10).unwrap(), [0, 3, 1]);
-        assert!(index.search("haskell", 10).unwrap().is_empty());
+        assert_eq!(index.search("haskell", 10).unwrap(), Vec::<u32>::new());
     }
 
     #[test]

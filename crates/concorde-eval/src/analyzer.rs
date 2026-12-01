@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn empty_and_separator_only_text_has_no_units() {
-        assert!(SimpleAnalyzer.analyze("").is_empty());
-        assert!(SimpleAnalyzer.analyze(" .,;、。").is_empty());
+        assert_eq!(SimpleAnalyzer.analyze(""), Vec::<String>::new());
+        assert_eq!(SimpleAnalyzer.analyze(" .,;、。"), Vec::<String>::new());
     }
 }
