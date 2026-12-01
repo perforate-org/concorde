@@ -221,10 +221,10 @@ fn log2(x: u64) -> u64 {
         mantissa = mantissa.saturating_mul(mantissa) >> ONE_SHIFT;
         if mantissa >= two {
             mantissa >>= 1;
-            fraction |= 1 << bit;
+            fraction = fraction.saturating_add(1 << bit);
         }
     }
-    (u64::from(int) << FRACTION_BITS) | fraction
+    (u64::from(int) << FRACTION_BITS).saturating_add(fraction)
 }
 
 /// The BM25 scorer of one query term, for the top-k driver.

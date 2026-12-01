@@ -25,9 +25,6 @@ const MANTISSA_BITS: u32 = 3;
 /// The mantissa mask, without its implicit leading bit.
 const MANTISSA_MASK: u32 = (1 << MANTISSA_BITS) - 1;
 
-/// The longest length that encodes without saturating.
-const LONGEST: u32 = (1 << 31) - 1;
-
 /// A document's length, quantized to one byte. Orders as the lengths do.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldNorm(u8);
@@ -41,17 +38,18 @@ impl FieldNorm {
 
     /// The norm of a document of `len` tokens.
     #[must_use]
-    pub const fn from_len(len: u32) -> Self {
-        let len = if len > LONGEST { LONGEST } else { len };
-        let Some(excess) = len.checked_sub(EXACT) else {
-            return Self(low_byte(len));
-        };
-        let bits = u32::BITS.saturating_sub(excess.leading_zeros());
-        let code = match bits.checked_sub(MANTISSA_BITS.saturating_add(1)) {
-            None => excess,
-            Some(shift) => ((excess >> shift) & MANTISSA_MASK) | (shift.saturating_add(1) << 3),
-        };
-        Self(low_byte(EXACT.saturating_add(code)))
+    pub fn from_len(len: u32) -> Self {
+        let byte = len.checked_sub(EXACT).map_or(len, |excess| {
+            let bits = u32::BITS.saturating_sub(excess.leading_zeros());
+            let code = bits
+                .checked_sub(MANTISSA_BITS.saturating_add(1))
+                .map_or(excess, |shift| {
+                    ((excess >> shift) & MANTISSA_MASK).saturating_add(shift.saturating_add(1) << 3)
+                });
+            EXACT.saturating_add(code)
+        });
+        // Past 255 only for lengths of 2^31 and more, which saturate.
+        Self(u8::try_from(byte).unwrap_or(u8::MAX))
     }
 
     /// The norm stored as `byte`.
@@ -74,9 +72,9 @@ impl FieldNorm {
             return byte;
         };
         let mantissa = code & MANTISSA_MASK;
-        let excess = (code >> 3)
-            .checked_sub(1)
-            .map_or(mantissa, |shift| (mantissa | (1 << MANTISSA_BITS)) << shift);
+        let excess = (code >> 3).checked_sub(1).map_or(mantissa, |shift| {
+            mantissa.saturating_add(1 << MANTISSA_BITS) << shift
+        });
         EXACT.saturating_add(excess)
     }
 
@@ -91,16 +89,6 @@ impl fmt::Debug for FieldNorm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "FieldNorm({} ≥ {})", self.0, self.len())
     }
-}
-
-/// The low byte of `value`, which the callers keep below 256.
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    reason = "const context: `u8::try_from` is not const, and every caller passes a value below 256"
-)]
-const fn low_byte(value: u32) -> u8 {
-    value as u8
 }
 
 /// Every document's norm, one byte per docid: a view over bytes the caller stores.
@@ -148,13 +136,22 @@ mod tests {
         assert_eq!(FieldNorm::from_len(24).to_byte(), 24);
         assert_eq!(FieldNorm::from_len(40), FieldNorm::from_len(41));
         assert_eq!(FieldNorm::from_len(41).len(), 40);
-        assert_eq!(FieldNorm::from_len(LONGEST), FieldNorm::LONGEST);
+        assert_eq!(FieldNorm::from_len((1 << 31) - 1), FieldNorm::LONGEST);
+        assert_eq!(FieldNorm::from_len(1 << 31), FieldNorm::LONGEST);
         assert_eq!(FieldNorm::from_len(u32::MAX), FieldNorm::LONGEST);
         assert_eq!(FieldNorm::LONGEST.len(), 24 + (15 << 27));
         assert_eq!(
             alloc::format!("{:?}", FieldNorm::from_len(5)),
             "FieldNorm(5 ≥ 5)"
         );
+    }
+
+    #[test]
+    fn long_lengths_keep_four_significant_bits() {
+        for (len, byte, floor) in [(100, 57, 96), (1000, 87, 984), (123_456, 143, 122_904)] {
+            let norm = FieldNorm::from_len(len);
+            assert_eq!((norm.to_byte(), norm.len()), (byte, floor));
+        }
     }
 
     #[test]

@@ -39,7 +39,7 @@ impl concorde_rank::FieldNorm
 pub const concorde_rank::FieldNorm::LONGEST: Self
 pub const concorde_rank::FieldNorm::SHORTEST: Self
 pub const fn concorde_rank::FieldNorm::from_byte(u8) -> Self
-pub const fn concorde_rank::FieldNorm::from_len(u32) -> Self
+pub fn concorde_rank::FieldNorm::from_len(u32) -> Self
 pub const fn concorde_rank::FieldNorm::is_empty(self) -> bool
 pub fn concorde_rank::FieldNorm::len(self) -> u32
 pub const fn concorde_rank::FieldNorm::to_byte(self) -> u8
