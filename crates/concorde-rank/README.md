@@ -10,10 +10,12 @@ crate stays `no_std` and free of floating point, and the top-k driver sums score
 | --- | --- | --- | --- |
 | `CollectionStats` | per field | `add_doc` / `remove_doc` | as documents come and go |
 | norms | 1 byte per docid | `FieldNorm::from_len` | once, when the document is written |
-| impacts | 2 bytes per docid block per term | `ImpactsBuf::record` | as postings are appended |
+| impacts | 3+ bytes per docid block the term occurs in | `ImpactsBuf::record` | as postings are appended |
 
 A norm is the document's length on a log scale (exact below 24 tokens, within 1/8 above). An
 impact is the largest tf and the smallest norm among a term's postings in one 128-docid block.
+The table is sparse: blocks without the term cost nothing, since the top-k driver only asks for
+the blocks of a list's own postings.
 
 ## Why impacts, not stored score bounds
 

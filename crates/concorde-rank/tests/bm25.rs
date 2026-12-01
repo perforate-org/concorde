@@ -106,6 +106,7 @@ fn check(corpus: &Corpus, params: Bm25Params, k: usize) -> Result<(), TestCaseEr
         .map(|(t, i)| bm25.term(t.len() as u64, Norms::new(&norms), i.impacts()))
         .collect();
     for (postings, scorer) in corpus.terms.iter().zip(&scorers) {
+        let mut scorer = scorer.clone();
         for &(docid, tf) in postings {
             prop_assert!(
                 scorer.score(Posting::new(docid, tf)) <= scorer.block_bound(docid_block(docid))
@@ -115,7 +116,9 @@ fn check(corpus: &Corpus, params: Bm25Params, k: usize) -> Result<(), TestCaseEr
     let mut lists: Vec<_> = encoded
         .iter()
         .zip(&scorers)
-        .map(|(bytes, &scorer)| QueryList::new(FreqVarintReader::new(bytes).unwrap(), scorer))
+        .map(|(bytes, scorer)| {
+            QueryList::new(FreqVarintReader::new(bytes).unwrap(), scorer.clone())
+        })
         .collect();
     let hits: Vec<(u32, u32)> = topk_disjunctive(&mut lists, k)
         .unwrap()
@@ -200,7 +203,7 @@ fn short_documents_outrank_long_ones_and_rare_terms_common_ones() {
     let bm25 = Bm25::new(Bm25Params::default(), corpus.stats());
     let norms = corpus.norms();
     let impacts: Vec<ImpactsBuf> = corpus.terms.iter().map(|t| corpus.impacts(t)).collect();
-    let common = bm25.term(4, Norms::new(&norms), impacts[0].impacts());
+    let mut common = bm25.term(4, Norms::new(&norms), impacts[0].impacts());
     let rare = bm25.term(1, Norms::new(&norms), impacts[1].impacts());
     assert!(common.score(Posting::new(0, 1)) > common.score(Posting::new(1, 1)));
     assert!(rare.score(Posting::new(2, 1)) > common.score(Posting::new(2, 1)));

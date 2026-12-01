@@ -10,4 +10,8 @@ exclude_re = [
     'replace > with >= in sort_by_frontier',
     # Sizes the driver's heap up front; a wrong size only reallocates.
     'replace QueryList<R, S>::postings -> usize',
+    # An impact cursor already at the asked block's gap finds the same entry after a rewind.
+    "replace < with <= in Impacts<'a>::get",
+    # A posting in the last entry's block matches the arm before; an insert there only widens.
+    'replace > with >= in ImpactsBuf::record',
 ]

@@ -16,13 +16,15 @@ use core::fmt;
 ///
 /// [`Self::block_bound`] must bound [`Self::score`] for every posting of the term's list in that
 /// block; the driver skips blocks whose bounds cannot beat its current top k, so a bound that is
-/// too low loses hits, and one that is too high only prunes less.
+/// too low loses hits, and one that is too high only prunes less. The driver asks only for the
+/// blocks of the list's postings, in ascending order, so a scorer may read its bounds with a
+/// cursor.
 pub trait Scorer {
     /// The contribution of `posting` to its document's score.
     fn score(&self, posting: Posting) -> u32;
 
     /// An upper bound on [`Self::score`] over the postings in docid block `block`.
-    fn block_bound(&self, block: usize) -> u32;
+    fn block_bound(&mut self, block: usize) -> u32;
 }
 
 /// The contribution of a posting by its term frequency, built by the scoring layer. Lists that
@@ -81,7 +83,7 @@ impl Scorer for TfScorer<'_> {
     }
 
     #[inline]
-    fn block_bound(&self, block: usize) -> u32 {
+    fn block_bound(&mut self, block: usize) -> u32 {
         self.block_bounds.get(block).copied().unwrap_or(u32::MAX)
     }
 }
@@ -93,7 +95,7 @@ mod tests {
     #[test]
     fn tf_scorer_adds_weight_and_part() {
         let parts = TfParts::new(core::array::from_fn(|tf| u32::try_from(tf).unwrap_or(0)));
-        let scorer = TfScorer::new(10, &parts, &[7]);
+        let mut scorer = TfScorer::new(10, &parts, &[7]);
         assert_eq!(scorer.score(Posting::new(3, 4)), 14);
         assert_eq!(
             TfScorer::new(u32::MAX, &parts, &[]).score(Posting::new(0, 9)),
