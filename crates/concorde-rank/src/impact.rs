@@ -89,7 +89,7 @@ const MAX_GAP_BYTES: usize = 5;
 fn push_gap(out: &mut Vec<u8>, gap: u32) {
     let mut rest = gap;
     while rest >= 0x80 {
-        out.push(u8::try_from(rest & 0x7F).unwrap_or(0) | 0x80);
+        out.push(u8::try_from((rest | 0x80) & 0xFF).unwrap_or(0));
         rest >>= 7;
     }
     out.push(u8::try_from(rest).unwrap_or(0));
