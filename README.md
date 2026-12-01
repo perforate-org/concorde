@@ -13,16 +13,19 @@ documents matching any of several lists. It keeps three promises:
 3. **No panics.** An encoder's precondition is an `EncodeError`; a damaged list is a
    `CorruptPostings` at the first read that meets it, never a wrong posting.
 
-The crate knows storage facts only. Docids and term frequencies are opaque integers; weights,
-the tf→part table and block bounds come from the scoring layer above, and contributions are
-summed as given. Analyzers live elsewhere (for Japanese, see
+The crate knows storage facts only. Docids and term frequencies are opaque integers; each query
+list brings a `Scorer` from the ranking layer above, which weighs its postings and bounds each
+docid block, and contributions are summed as given. `TfScorer` is the model-free one (a weight
+plus a tf→part table); BM25, the default model, lives in
+[`concorde-rank`](crates/concorde-rank/README.md). Analyzers live elsewhere (for Japanese, see
 [morph-dict](https://github.com/perforate-org/morph-dict)). The crate is `no_std` + `alloc`.
 
 ## Use
 
 ```rust
 use concorde_index::{
-    FreqVarintReader, QueryList, TfParts, docid_block, encode_freq_varint, topk_disjunctive,
+    FreqVarintReader, QueryList, TfParts, TfScorer, docid_block, encode_freq_varint,
+    topk_disjunctive,
 };
 
 // Index time: one list per term.
@@ -33,11 +36,11 @@ let db = encode_freq_varint(&[4, 7], &[1, 3])?;
 let rust_bounds = [3, 0, 0, 0, 0, 0, 0, 6];
 let db_bounds = [4];
 
-// Query time: a weight per term and a tf→part table from the scoring layer.
+// Query time: a scorer per term; here a weight and a tf→part table.
 let parts = TfParts::new(core::array::from_fn(|tf| tf as u32));
 let mut lists = [
-    QueryList::new(FreqVarintReader::new(&rust)?, 1, &rust_bounds, &parts),
-    QueryList::new(FreqVarintReader::new(&db)?, 1, &db_bounds, &parts),
+    QueryList::new(FreqVarintReader::new(&rust)?, TfScorer::new(1, &parts, &rust_bounds)),
+    QueryList::new(FreqVarintReader::new(&db)?, TfScorer::new(1, &parts, &db_bounds)),
 ];
 let hits = topk_disjunctive(&mut lists, 2)?;
 assert_eq!((hits[0].docid(), hits[0].score()), (900, 6));

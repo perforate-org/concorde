@@ -1,0 +1,30 @@
+[package]
+name = "concorde-rank"
+version.workspace = true
+edition.workspace = true
+description = "Ranking models for concorde-index: BM25 in fixed point, with quantized document-length norms, collection statistics and per-block impacts that keep block-max pruning exact."
+repository = "https://github.com/perforate-org/concorde"
+keywords = ["bm25", "ranking", "search", "inverted-index", "no-std"]
+categories = ["algorithms", "text-processing", "no-std"]
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+readme = "README.md"
+autotests = false
+
+[lints]
+workspace = true
+
+[dependencies]
+concorde-index = { version = "0.1.0", path = "../concorde-index" }
+
+[dev-dependencies]
+expect-test = "1.5"
+proptest = "1"
+public-api = "0.52"
+rustdoc-json = "0.9"
+
+[[test]]
+name = "bm25"
+
+[[test]]
+name = "public_api"

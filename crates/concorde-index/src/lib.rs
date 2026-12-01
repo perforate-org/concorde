@@ -9,7 +9,8 @@
 //!
 //! ```
 //! use concorde_index::{
-//!     FreqVarintReader, QueryList, TfParts, docid_block, encode_freq_varint, topk_disjunctive,
+//!     FreqVarintReader, QueryList, TfParts, TfScorer, docid_block, encode_freq_varint,
+//!     topk_disjunctive,
 //! };
 //!
 //! // Index time: one list per term.
@@ -20,11 +21,11 @@
 //! let rust_bounds = [3, 0, 0, 0, 0, 0, 0, 6];
 //! let db_bounds = [4];
 //!
-//! // Query time: a weight per term and a tf→part table from the scoring layer.
+//! // Query time: a scorer per term; here a weight and a tf→part table.
 //! let parts = TfParts::new(core::array::from_fn(|tf| tf as u32));
 //! let mut lists = [
-//!     QueryList::new(FreqVarintReader::new(&rust)?, 1, &rust_bounds, &parts),
-//!     QueryList::new(FreqVarintReader::new(&db)?, 1, &db_bounds, &parts),
+//!     QueryList::new(FreqVarintReader::new(&rust)?, TfScorer::new(1, &parts, &rust_bounds)),
+//!     QueryList::new(FreqVarintReader::new(&db)?, TfScorer::new(1, &parts, &db_bounds)),
 //! ];
 //! let hits = topk_disjunctive(&mut lists, 2)?;
 //! assert_eq!((hits[0].docid(), hits[0].score()), (900, 6));
@@ -32,8 +33,9 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 //!
-//! The crate knows storage facts only. Docids and term frequencies are opaque integers; scores,
-//! weights and block bounds arrive from the layer above, and analyzers live elsewhere.
+//! The crate knows storage facts only. Docids and term frequencies are opaque integers; each
+//! list's [`Scorer`] comes from the ranking layer above (`concorde-rank` for BM25), and analyzers
+//! live elsewhere.
 //!
 //! Library code never panics: an encoder's precondition is an [`EncodeError`], a damaged list a
 //! [`CorruptPostings`] at the first read that meets it. The crate is `no_std` + `alloc`.
@@ -42,12 +44,13 @@
 
 extern crate alloc;
 
-// Layers, each using only those before it: `error` and `block`, then `posting`, then `codec`
-// and `topk`.
+// Layers, each using only those before it: `error` and `block`, then `posting`, then `score`,
+// then `codec` and `topk`.
 mod block;
 mod codec;
 mod error;
 mod posting;
+mod score;
 mod topk;
 
 pub use block::{LOGICAL_BLOCK_SIZE, docid_block};
@@ -57,4 +60,5 @@ pub use codec::{
 };
 pub use error::{AppendError, CorruptPostings, EncodeError};
 pub use posting::{PlainReader, Posting, PostingReader};
-pub use topk::{Hit, QueryList, TfParts, topk_disjunctive};
+pub use score::{Scorer, TfParts, TfScorer};
+pub use topk::{Hit, QueryList, topk_disjunctive};

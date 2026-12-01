@@ -79,16 +79,22 @@ impl concorde_index::Posting
 pub const fn concorde_index::Posting::docid(self) -> u32
 pub const fn concorde_index::Posting::new(u32, u8) -> Self
 pub const fn concorde_index::Posting::tf(self) -> u8
-pub struct concorde_index::QueryList<'a, R>
-impl<'a, R: concorde_index::PostingReader> concorde_index::QueryList<'a, R>
-pub const fn concorde_index::QueryList<'a, R>::new(R, u32, &'a [u32], &'a concorde_index::TfParts) -> Self
-pub const fn concorde_index::QueryList<'a, R>::reader(&self) -> &R
+pub struct concorde_index::QueryList<R, S>
+impl<R: concorde_index::PostingReader, S: concorde_index::Scorer> concorde_index::QueryList<R, S>
+pub const fn concorde_index::QueryList<R, S>::new(R, S) -> Self
+pub const fn concorde_index::QueryList<R, S>::reader(&self) -> &R
 pub struct concorde_index::TfParts(_)
 impl concorde_index::TfParts
 pub const fn concorde_index::TfParts::new([u32; 256]) -> Self
 pub fn concorde_index::TfParts::part(&self, u8) -> u32
 impl core::fmt::Debug for concorde_index::TfParts
 pub fn concorde_index::TfParts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct concorde_index::TfScorer<'a>
+impl<'a> concorde_index::TfScorer<'a>
+pub const fn concorde_index::TfScorer<'a>::new(u32, &'a concorde_index::TfParts, &'a [u32]) -> Self
+impl concorde_index::Scorer for concorde_index::TfScorer<'_>
+pub fn concorde_index::TfScorer<'_>::block_bound(&self, usize) -> u32
+pub fn concorde_index::TfScorer<'_>::score(&self, concorde_index::Posting) -> u32
 pub struct concorde_index::VarintReader<'a>(_)
 impl<'a> concorde_index::VarintReader<'a>
 pub fn concorde_index::VarintReader<'a>::new(&'a [u8]) -> core::result::Result<Self, concorde_index::CorruptPostings>
@@ -143,9 +149,15 @@ pub fn concorde_index::VarintReader<'_>::next_step(&mut self) -> core::result::R
 pub fn concorde_index::VarintReader<'_>::peek(&mut self) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
 pub fn concorde_index::VarintReader<'_>::pos(&self) -> u32
 pub fn concorde_index::VarintReader<'_>::tf(&mut self) -> core::result::Result<core::option::Option<u8>, concorde_index::CorruptPostings>
+pub trait concorde_index::Scorer
+pub fn concorde_index::Scorer::block_bound(&self, usize) -> u32
+pub fn concorde_index::Scorer::score(&self, concorde_index::Posting) -> u32
+impl concorde_index::Scorer for concorde_index::TfScorer<'_>
+pub fn concorde_index::TfScorer<'_>::block_bound(&self, usize) -> u32
+pub fn concorde_index::TfScorer<'_>::score(&self, concorde_index::Posting) -> u32
 pub fn concorde_index::append_freq_varint(&[u8], u32, u32) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::AppendError>
 pub fn concorde_index::append_varint(&[u8], u32) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::AppendError>
 pub fn concorde_index::docid_block(u32) -> usize
 pub fn concorde_index::encode_freq_varint(&[u32], &[u32]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::EncodeError>
 pub fn concorde_index::encode_varint(&[u32]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::EncodeError>
-pub fn concorde_index::topk_disjunctive<R: concorde_index::PostingReader>(&mut [concorde_index::QueryList<'_, R>], usize) -> core::result::Result<alloc::vec::Vec<concorde_index::Hit>, concorde_index::CorruptPostings>
+pub fn concorde_index::topk_disjunctive<R: concorde_index::PostingReader, S: concorde_index::Scorer>(&mut [concorde_index::QueryList<R, S>], usize) -> core::result::Result<alloc::vec::Vec<concorde_index::Hit>, concorde_index::CorruptPostings>
