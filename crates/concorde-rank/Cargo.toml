@@ -28,3 +28,6 @@ name = "bm25"
 
 [[test]]
 name = "public_api"
+
+[[test]]
+name = "impacts"

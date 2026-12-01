@@ -228,7 +228,7 @@ fn log2(x: u64) -> u64 {
 }
 
 /// The BM25 scorer of one query term, for the top-k driver.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Bm25Term<'a> {
     weight: u32,
     length_factors: &'a [u32; 256],
@@ -268,7 +268,7 @@ impl Scorer for Bm25Term<'_> {
     }
 
     #[inline]
-    fn block_bound(&self, block: usize) -> u32 {
+    fn block_bound(&mut self, block: usize) -> u32 {
         self.impacts.get(block).map_or(u32::MAX, |impact| {
             self.part(impact.max_tf(), impact.min_norm())
         })
@@ -314,7 +314,7 @@ mod tests {
     fn empty_fields_still_score() {
         let bm25 = Bm25::new(Bm25Params::default(), CollectionStats::default());
         let impacts = Impacts::new(&[]).unwrap();
-        let term = bm25.term(0, Norms::new(&[0]), impacts);
+        let mut term = bm25.term(0, Norms::new(&[0]), impacts);
         assert!(term.score(Posting::new(0, 1)) > 0);
         assert_eq!(term.block_bound(0), u32::MAX);
         assert_eq!(term.score(Posting::new(0, 0)), 0);
