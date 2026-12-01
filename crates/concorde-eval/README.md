@@ -14,8 +14,8 @@ as such.
 
 ```sh
 just fetch-datasets                 # once: downloads and subsets into target/eval-datasets
-just eval                           # tf-sum and BM25 over every dataset, Markdown on stdout
-just eval --scoring bm25 --k1 0.9 --b 0.4 --passes 3
+just eval                           # every scoring over every dataset, Markdown on stdout
+just eval --scoring bm25,rank-bm25 --k1 0.9 --b 0.4 --passes 3
 ```
 
 `just eval` also writes `target/eval-report.json`. The binary takes dataset directories
@@ -53,16 +53,22 @@ Three traits meet in `evaluate`:
 - **`Retriever`**: the engine under test. It indexes the documents (named by ordinal) and
   answers a query with ordinals, best first, and reports a `Footprint`. `ConcordeIndex` is the
   reference engine: an in-memory index of `concorde-index` lists ranked by the block-max
-  top-k driver. A store (Gleaph's text canister, Oleaph's KV) wraps itself in this trait to be
-  measured end to end on the same datasets.
+  top-k driver. `RankIndex` ranks with `concorde-rank`'s BM25 instead: raw term frequencies, a
+  `FieldNorm` byte per document and per-block impacts per term, normalized at query time. A
+  store (Gleaph's text canister, Oleaph's KV) wraps itself in this trait to be measured end to
+  end on the same datasets.
 - **`Analyzer`**: text to units. `SimpleAnalyzer` (fullwidth fold, lowercase, words, CJK
   bigrams) is a dependency-free floor, not a production analyzer; a store plugs in its own.
 - **`Scoring`**: the driver's additive integer model, split into a byte stored per posting at
   index time and a per-term weight plus byte→part table at query time. `TfSum` is the scoring
   Gleaph ships today (`1 + tf` per matched term); `Bm25` stores quantized BM25 tf components and
-  scales them by IDF at query time. A new scoring layer in `concorde-index` is compared by
-  implementing `Scoring` for it.
+  scales them by IDF at query time.
 
-The property test in `tests/harness.rs` checks that `ConcordeIndex` returns exactly the ranking
-a scoring defines (computed by brute force), so a quality difference between scorings is the
+The command line runs three configurations per dataset: `tf-sum` (Gleaph today), `bm25` (length
+normalization baked into each posting's byte at index time) and `rank-bm25` (`concorde-rank`,
+normalized at query time from per-document norms). The last two differ in where normalization
+happens, so the report prices that choice in quality, latency and bytes.
+
+The property test in `tests/harness.rs` checks that `ConcordeIndex` and `RankIndex` return
+exactly the ranking their scoring defines (computed by brute force), so a quality difference between scorings is the
 scoring's, not pruning's.

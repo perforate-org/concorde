@@ -3,12 +3,18 @@
 
 #![expect(
     clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::as_conversions,
     reason = "test helpers over small known inputs; a broken helper should fail the test"
 )]
 
 use concorde_eval::{
-    Analyzer, Bm25, CollectionStats, ConcordeIndex, Dataset, Document, EvalError, Report,
-    Retriever, RunConfig, Scoring, SimpleAnalyzer, TfSum, evaluate,
+    Analyzer, Bm25, CollectionStats, ConcordeIndex, Dataset, Document, EvalError, RankIndex,
+    Report, Retriever, RunConfig, Scoring, SimpleAnalyzer, TfSum, evaluate,
+};
+use concorde_index::{Posting, Scorer};
+use concorde_rank::{
+    B, Bm25 as RankBm25, Bm25Params, CollectionStats as RankStats, FieldNorm, ImpactsBuf, K1, Norms,
 };
 use proptest::prelude::*;
 use std::collections::HashMap;
@@ -67,9 +73,10 @@ fn a_missing_split_is_an_io_error_and_a_bad_line_names_its_place() {
 fn evaluates_both_scorings_and_reports_them() {
     let dataset = Dataset::load_beir(mini(), "test").unwrap();
     let mut report = Report::new();
-    let mut engines: [Box<dyn Retriever>; 2] = [
+    let mut engines: [Box<dyn Retriever>; 3] = [
         Box::new(ConcordeIndex::new(SimpleAnalyzer::new(), TfSum::new())),
         Box::new(ConcordeIndex::new(SimpleAnalyzer::new(), Bm25::default())),
+        Box::new(RankIndex::new(SimpleAnalyzer::new(), 1.2, 0.75).unwrap()),
     ];
     for engine in &mut engines {
         let run = evaluate(&dataset, engine.as_mut(), &RunConfig::with_passes(2)).unwrap();
@@ -85,39 +92,45 @@ fn evaluates_both_scorings_and_reports_them() {
     );
     assert!(markdown.contains("### Across datasets"));
     let json: serde_json::Value = serde_json::from_str(&report.to_json().unwrap()).unwrap();
-    assert_eq!(json["runs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(json["runs"].as_array().map(Vec::len), Some(3));
 }
 
-/// The ranking `scoring` defines, computed by brute force: every document's summed
-/// contribution, best first by (score desc, ordinal asc), zero scores dropped.
-fn exhaustive(scoring: &impl Scoring, documents: &[Document], query: &str, k: usize) -> Vec<u32> {
-    let analyzed: Vec<Vec<String>> = documents
+/// Every document's units, by ordinal.
+fn analyzed(documents: &[Document]) -> Vec<Vec<String>> {
+    documents
         .iter()
         .map(|d| SimpleAnalyzer::new().analyze(d.text()))
-        .collect();
-    let lengths: Vec<u32> = analyzed
+        .collect()
+}
+
+fn lengths(analyzed: &[Vec<String>]) -> Vec<u32> {
+    analyzed
         .iter()
         .map(|units| u32::try_from(units.len()).unwrap())
-        .collect();
-    let stats = CollectionStats::of_lengths(&lengths);
+        .collect()
+}
+
+/// The ranking a per-posting contribution defines, computed by brute force: every document's
+/// summed contribution (saturating, as the driver sums), best first by (score desc, ordinal
+/// asc), zero scores dropped. `contribution(term, df, ordinal, tf)` scores one posting.
+fn brute_force(
+    analyzed: &[Vec<String>],
+    query: &str,
+    k: usize,
+    contribution: impl Fn(&str, u32, u32, u32) -> u32,
+) -> Vec<u32> {
     let mut terms: Vec<String> = SimpleAnalyzer::new().analyze(query);
     terms.sort();
     terms.dedup();
     let mut scores: HashMap<u32, u32> = HashMap::new();
     for term in &terms {
-        let df = analyzed.iter().filter(|units| units.contains(term)).count();
-        if df == 0 {
-            continue;
-        }
-        let plan = scoring.term_plan(u32::try_from(df).unwrap(), &stats);
+        let df =
+            u32::try_from(analyzed.iter().filter(|units| units.contains(term)).count()).unwrap();
         for (units, ordinal) in analyzed.iter().zip(0_u32..) {
-            let tf = units.iter().filter(|unit| *unit == term).count();
+            let tf = u32::try_from(units.iter().filter(|unit| *unit == term).count()).unwrap();
             if tf > 0 {
-                let length = u32::try_from(units.len()).unwrap();
-                let value = scoring.posting_value(u32::try_from(tf).unwrap(), length, &stats);
-                // The driver saturates its sums; so does the model.
                 let score = scores.entry(ordinal).or_insert(0);
-                *score = score.saturating_add(plan.bound(value));
+                *score = score.saturating_add(contribution(term, df, ordinal, tf));
             }
         }
     }
@@ -128,6 +141,41 @@ fn exhaustive(scoring: &impl Scoring, documents: &[Document], query: &str, k: us
         .take(k)
         .map(|(ordinal, _)| ordinal)
         .collect()
+}
+
+/// The ranking `scoring` defines over `documents`.
+fn exhaustive(scoring: &impl Scoring, documents: &[Document], query: &str, k: usize) -> Vec<u32> {
+    let analyzed = analyzed(documents);
+    let lengths = lengths(&analyzed);
+    let stats = CollectionStats::of_lengths(&lengths);
+    brute_force(&analyzed, query, k, |_, df, ordinal, tf| {
+        let value = scoring.posting_value(tf, lengths[ordinal as usize], &stats);
+        scoring.term_plan(df, &stats).bound(value)
+    })
+}
+
+/// The ranking `concorde-rank`'s BM25 defines over `documents`.
+fn exhaustive_rank(documents: &[Document], query: &str, k: usize) -> Vec<u32> {
+    let analyzed = analyzed(documents);
+    let mut stats = RankStats::default();
+    let norms: Vec<u8> = lengths(&analyzed)
+        .into_iter()
+        .map(|length| {
+            stats.add_doc(length);
+            FieldNorm::from_len(length).to_byte()
+        })
+        .collect();
+    let params = Bm25Params::new(
+        K1::from_thousandths(1200),
+        B::from_thousandths(750).unwrap(),
+    );
+    let bm25 = RankBm25::new(params, stats);
+    // Scoring a posting reads no impacts; they only bound blocks.
+    let impacts = ImpactsBuf::new();
+    brute_force(&analyzed, query, k, |_, df, ordinal, tf| {
+        bm25.term(u64::from(df), Norms::new(&norms), impacts.impacts())
+            .score(Posting::new(ordinal, u8::try_from(tf).unwrap_or(u8::MAX)))
+    })
 }
 
 fn corpus() -> impl Strategy<Value = Vec<Document>> {
@@ -161,5 +209,9 @@ proptest! {
         let mut bm25 = ConcordeIndex::new(SimpleAnalyzer::new(), Bm25::default());
         bm25.index(&documents).unwrap();
         prop_assert_eq!(bm25.search(&query, k).unwrap(), exhaustive(&Bm25::default(), &documents, &query, k));
+
+        let mut rank = RankIndex::new(SimpleAnalyzer::new(), 1.2, 0.75).unwrap();
+        rank.index(&documents).unwrap();
+        prop_assert_eq!(rank.search(&query, k).unwrap(), exhaustive_rank(&documents, &query, k));
     }
 }

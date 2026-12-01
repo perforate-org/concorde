@@ -226,7 +226,7 @@ fn saturating_u32(n: usize) -> u32 {
     clippy::cast_sign_loss,
     reason = "a float-to-int `as` saturates and maps NaN to zero, which is the intent"
 )]
-const fn saturating_from_real(x: f64) -> u32 {
+pub(crate) const fn saturating_from_real(x: f64) -> u32 {
     x as u32
 }
 
