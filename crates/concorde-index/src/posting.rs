@@ -38,7 +38,8 @@ impl Posting {
 ///
 /// Implement it to filter or wrap another reader (deleted documents, a candidate set): forward
 /// [`Self::advance`] and [`Self::next_step`] to the inner reader's, so skipping and decoding stay
-/// the codec's.
+/// the codec's, and [`Self::pos`] and [`Self::block_end`], so block bounds stay aligned with the
+/// stored list's blocks.
 pub trait PostingReader {
     /// Postings in the whole list, consumed or not; known without decoding.
     fn len(&self) -> u32;
@@ -49,6 +50,10 @@ pub trait PostingReader {
     }
 
     /// Postings consumed so far: the frontier's position in the list.
+    ///
+    /// The top-k driver finds the frontier's block from it ([`posting_block`](crate::posting_block())),
+    /// so a wrapper that filters postings must forward the stored list's position, not count
+    /// the postings it lets through.
     fn pos(&self) -> u32;
 
     /// The last docid of block `block` ([`posting_block`](crate::posting_block()) positions), or
