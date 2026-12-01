@@ -59,12 +59,24 @@ Three traits meet in `evaluate`:
   end on the same datasets.
 - **`Analyzer`**: text to units. `SimpleAnalyzer` (fullwidth fold, lowercase, words, CJK
   bigrams) is a dependency-free floor, not a production analyzer; a store plugs in its own.
+  `MorphAnalyzer` is Gleaph's dictionary analysis (`morph-dict` over mecab-ipadic) with the
+  emitted forms as a parameter: lemma, surface or both, optionally with the CJK bigrams as
+  terms of their own.
 - **`Scoring`**: the driver's additive integer model, split into a byte stored per posting at
   index time and a per-term weight plus byte→part table at query time. `TfSum` is the scoring
   Gleaph ships today (`1 + tf` per matched term); `Bm25` stores quantized BM25 tf components and
   scales them by IDF at query time.
 
-The command line runs three configurations per dataset: `tf-sum` (Gleaph today), `bm25` (length
+`--analyzer` picks the analyzers (default `simple`); the `ipadic-*` ones need the compiled
+dictionary (`just ipadic` fetches it into `target/ipadic`):
+
+```sh
+just ipadic
+just eval --scoring bm25 --ipadic target/ipadic \
+    --analyzer simple,ipadic-lemma,ipadic-surface,ipadic-lemma+surface,ipadic-lemma+bigram
+```
+
+By default the command line runs three scorings per dataset: `tf-sum` (Gleaph today), `bm25` (length
 normalization baked into each posting's byte at index time) and `rank-bm25` (`concorde-rank`,
 normalized at query time from per-document norms). The last two differ in where normalization
 happens, so the report prices that choice in quality, latency and bytes.

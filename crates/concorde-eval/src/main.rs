@@ -2,11 +2,20 @@
 //!
 //! ```text
 //! concorde-eval [--split test] [--scoring tf-sum,bm25,rank-bm25] [--k1 1.2] [--b 0.75]
+//!               [--analyzer simple,ipadic-lemma,...] [--ipadic DIR]
 //!               [--passes 1] [--json report.json] DATASET_DIR...
 //! ```
 //!
 //! Prints a Markdown report; `--json` also writes the full report as JSON. Each dataset is
-//! evaluated once per scoring, with the dependency-free `simple` analyzer:
+//! evaluated once per analyzer and scoring. Analyzers:
+//!
+//! - `simple` (the default): dependency-free words and CJK bigrams;
+//! - `ipadic-lemma`, `ipadic-surface`, `ipadic-lemma+surface`: Gleaph's dictionary analysis over
+//!   the compiled mecab-ipadic in `--ipadic DIR` (`MORPH_DICT_IPADIC` when the flag is absent),
+//!   emitting lemmas, surfaces or both; a `+bigram` suffix adds the CJK bigrams as their own
+//!   terms.
+//!
+//! Scorings:
 //!
 //! - `tf-sum`: Gleaph's current `1 + tf` per matched term;
 //! - `bm25`: BM25 with length normalization baked into a byte per posting at index time;
@@ -14,13 +23,13 @@
 //!   document.
 
 use concorde_eval::{
-    Bm25, ConcordeIndex, Dataset, EvalError, RankIndex, Report, Retriever, RunConfig,
-    SimpleAnalyzer, TfSum, evaluate,
+    Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Emission, EvalError, MorphAnalyzer,
+    RankIndex, Report, Retriever, RunConfig, SimpleAnalyzer, TfSum, evaluate,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--passes N] [--json PATH] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--passes N] [--json PATH] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -30,10 +39,19 @@ enum ScoringChoice {
     RankBm25,
 }
 
+/// An analyzer named on the command line.
+#[derive(Debug, Clone, Copy)]
+enum AnalyzerChoice {
+    Simple,
+    Ipadic(Emission, CjkBigrams),
+}
+
 #[derive(Debug)]
 struct Args {
     split: String,
     scorings: Vec<ScoringChoice>,
+    analyzers: Vec<AnalyzerChoice>,
+    ipadic: Option<PathBuf>,
     k1: f64,
     b: f64,
     passes: u32,
@@ -50,6 +68,8 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             ScoringChoice::Bm25,
             ScoringChoice::RankBm25,
         ],
+        analyzers: vec![AnalyzerChoice::Simple],
+        ipadic: std::env::var_os("MORPH_DICT_IPADIC").map(PathBuf::from),
         k1: defaults.k1(),
         b: defaults.b(),
         passes: 1,
@@ -61,6 +81,8 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         match arg.as_str() {
             "--split" => args.split = value()?,
             "--scoring" => args.scorings = scorings(&value()?)?,
+            "--analyzer" => args.analyzers = analyzers(&value()?)?,
+            "--ipadic" => args.ipadic = Some(PathBuf::from(value()?)),
             "--k1" => args.k1 = number(&value()?)?,
             "--b" => args.b = number(&value()?)?,
             "--passes" => args.passes = number(&value()?)?,
@@ -89,30 +111,75 @@ fn scorings(list: &str) -> Result<Vec<ScoringChoice>, String> {
         .collect()
 }
 
+fn analyzers(list: &str) -> Result<Vec<AnalyzerChoice>, String> {
+    list.split(',')
+        .map(|name| {
+            let name = name.trim();
+            if name == "simple" {
+                return Ok(AnalyzerChoice::Simple);
+            }
+            let unknown = || format!("unknown analyzer {name:?} (simple, ipadic-lemma, ipadic-surface, ipadic-lemma+surface, each ipadic one with an optional +bigram)");
+            let rest = name.strip_prefix("ipadic-").ok_or_else(unknown)?;
+            let (rest, bigrams) = rest
+                .strip_suffix("+bigram")
+                .map_or((rest, CjkBigrams::Without), |rest| (rest, CjkBigrams::With));
+            let emission = match rest {
+                "lemma" => Emission::Lemma,
+                "surface" => Emission::Surface,
+                "lemma+surface" => Emission::LemmaAndSurface,
+                _ => return Err(unknown()),
+            };
+            Ok(AnalyzerChoice::Ipadic(emission, bigrams))
+        })
+        .collect()
+}
+
 fn number<T: core::str::FromStr>(text: &str) -> Result<T, String> {
     text.parse()
         .map_err(|_| format!("{text:?} is not a number"))
 }
 
+fn open(choice: AnalyzerChoice, ipadic: Option<&Path>) -> Result<Box<dyn Analyzer>, EvalError> {
+    Ok(match choice {
+        AnalyzerChoice::Simple => Box::new(SimpleAnalyzer::new()),
+        AnalyzerChoice::Ipadic(emission, bigrams) => {
+            let dir = ipadic.ok_or_else(|| {
+                EvalError::Engine(
+                    "ipadic analyzers need --ipadic DIR or MORPH_DICT_IPADIC".to_owned(),
+                )
+            })?;
+            Box::new(MorphAnalyzer::open_ipadic(dir, emission, bigrams)?)
+        }
+    })
+}
+
+fn engine<'a>(
+    analyzer: &'a dyn Analyzer,
+    scoring: ScoringChoice,
+    args: &Args,
+) -> Result<Box<dyn Retriever + 'a>, EvalError> {
+    Ok(match scoring {
+        ScoringChoice::TfSum => Box::new(ConcordeIndex::new(analyzer, TfSum::new())),
+        ScoringChoice::Bm25 => Box::new(ConcordeIndex::new(analyzer, Bm25::new(args.k1, args.b))),
+        ScoringChoice::RankBm25 => Box::new(RankIndex::new(analyzer, args.k1, args.b)?),
+    })
+}
+
 fn run(args: &Args) -> Result<Report, EvalError> {
     let config = RunConfig::with_passes(args.passes);
+    let analyzers = args
+        .analyzers
+        .iter()
+        .map(|choice| open(*choice, args.ipadic.as_deref()))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut report = Report::new();
     for dir in &args.datasets {
         let dataset = Dataset::load_beir(dir, &args.split)?;
-        for scoring in &args.scorings {
-            let mut engine: Box<dyn Retriever> = match scoring {
-                ScoringChoice::TfSum => {
-                    Box::new(ConcordeIndex::new(SimpleAnalyzer::new(), TfSum::new()))
-                }
-                ScoringChoice::Bm25 => Box::new(ConcordeIndex::new(
-                    SimpleAnalyzer::new(),
-                    Bm25::new(args.k1, args.b),
-                )),
-                ScoringChoice::RankBm25 => {
-                    Box::new(RankIndex::new(SimpleAnalyzer::new(), args.k1, args.b)?)
-                }
-            };
-            report.push(evaluate(&dataset, engine.as_mut(), &config)?);
+        for analyzer in &analyzers {
+            for scoring in &args.scorings {
+                let mut engine = engine(analyzer.as_ref(), *scoring, args)?;
+                report.push(evaluate(&dataset, engine.as_mut(), &config)?);
+            }
         }
     }
     Ok(report)
@@ -144,5 +211,35 @@ fn main() -> ExitCode {
             eprintln!("concorde-eval: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analyzer_names_parse_to_emissions_and_bigrams() {
+        let parsed =
+            analyzers("simple, ipadic-lemma,ipadic-surface+bigram,ipadic-lemma+surface").unwrap();
+        let shown: Vec<String> = parsed.iter().map(|choice| format!("{choice:?}")).collect();
+        assert_eq!(
+            shown,
+            [
+                "Simple",
+                "Ipadic(Lemma, Without)",
+                "Ipadic(Surface, With)",
+                "Ipadic(LemmaAndSurface, Without)",
+            ]
+        );
+        assert!(analyzers("ipadic-stem").is_err());
+        assert!(analyzers("mecab").is_err());
+    }
+
+    #[test]
+    fn ipadic_analyzers_need_a_dictionary() {
+        let choice = AnalyzerChoice::Ipadic(Emission::Lemma, CjkBigrams::With);
+        assert!(matches!(open(choice, None), Err(EvalError::Engine(_))));
+        assert_eq!(open(AnalyzerChoice::Simple, None).unwrap().name(), "simple");
     }
 }

@@ -57,7 +57,7 @@ impl<A: Analyzer, S: Scoring> Retriever for ConcordeIndex<A, S> {
 
     fn search(&self, query: &str, k: usize) -> Result<Vec<u32>, EvalError> {
         let mut opened = Vec::new();
-        for unit in distinct_units(&self.analyzer, query) {
+        for unit in distinct_units(&self.analyzer, query)? {
             let Some(list) = self.terms.get(&unit) else {
                 continue;
             };

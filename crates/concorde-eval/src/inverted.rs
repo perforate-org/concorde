@@ -19,7 +19,7 @@ pub(crate) fn invert(
     let mut postings = Postings::new();
     let mut lengths = Vec::with_capacity(documents.len());
     for (document, docid) in documents.iter().zip(0_u32..) {
-        let units = analyzer.analyze(document.text());
+        let units = analyzer.analyze(document.text())?;
         lengths.push(u32::try_from(units.len()).map_err(|_| too_large("document"))?);
         let mut counts: HashMap<String, u32> = HashMap::new();
         for unit in units {
@@ -71,13 +71,16 @@ fn bytes(n: usize) -> u64 {
 }
 
 /// The distinct units of `query`, in first-occurrence order: a repeated query term counts once.
-pub(crate) fn distinct_units(analyzer: &impl Analyzer, query: &str) -> Vec<String> {
+pub(crate) fn distinct_units(
+    analyzer: &impl Analyzer,
+    query: &str,
+) -> Result<Vec<String>, EvalError> {
     let mut seen = BTreeSet::new();
-    analyzer
-        .analyze(query)
+    Ok(analyzer
+        .analyze(query)?
         .into_iter()
         .filter(|unit| seen.insert(unit.clone()))
-        .collect()
+        .collect())
 }
 
 /// Documents with ordinal ids for unit tests.

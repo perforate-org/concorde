@@ -117,7 +117,7 @@ impl<A: Analyzer> Retriever for RankIndex<A> {
         // Per query, as a live store would: the statistics may have moved since the last one.
         let bm25 = Bm25::new(self.params, self.stats);
         let mut lists = Vec::new();
-        for unit in distinct_units(&self.analyzer, query) {
+        for unit in distinct_units(&self.analyzer, query)? {
             let Some(list) = self.terms.get(&unit) else {
                 continue;
             };

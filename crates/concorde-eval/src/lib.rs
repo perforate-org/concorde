@@ -13,7 +13,8 @@
 //!   and Oleaph wrap their own stores in the same trait. [`RankIndex`] ranks with
 //!   `concorde-rank`'s BM25 (a norm byte per document, impacts per term).
 //! - [`Analyzer`]: text to indexable units. [`SimpleAnalyzer`] is a dependency-free stand-in;
-//!   an engine with its own analyzer plugs it in instead.
+//!   [`MorphAnalyzer`] is Gleaph's dictionary analysis, emitting the forms an [`Emission`]
+//!   names and optionally [`CjkBigrams`]; an engine with its own analyzer plugs it in instead.
 //! - [`Scoring`]: how [`ConcordeIndex`] turns term statistics into the integer contributions the
 //!   `concorde-index` top-k driver sums. [`TfSum`] is the scoring Gleaph ships today,
 //!   [`Bm25`] quantized BM25 impacts.
@@ -60,11 +61,12 @@ mod retriever;
 mod run;
 mod scoring;
 
-pub use analyzer::{Analyzer, SimpleAnalyzer};
+pub use analyzer::{Analyzer, CjkBigrams, MorphAnalyzer, SimpleAnalyzer};
 pub use dataset::{Dataset, Document, JudgedQuery};
 pub use error::EvalError;
 pub use index::ConcordeIndex;
 pub use metrics::Quality;
+pub use morph_dict::Emission;
 pub use rank::RankIndex;
 pub use report::Report;
 pub use retriever::{Footprint, Retriever};
