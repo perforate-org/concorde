@@ -10,7 +10,8 @@
 //!
 //! - [`Retriever`]: an engine under test. It indexes a [`Dataset`]'s documents and answers a
 //!   query with document ordinals, best first. [`ConcordeIndex`] is the reference engine; Gleaph
-//!   and Oleaph wrap their own stores in the same trait.
+//!   and Oleaph wrap their own stores in the same trait. [`RankIndex`] ranks with
+//!   `concorde-rank`'s BM25 (a norm byte per document, impacts per term).
 //! - [`Analyzer`]: text to indexable units. [`SimpleAnalyzer`] is a dependency-free stand-in;
 //!   an engine with its own analyzer plugs it in instead.
 //! - [`Scoring`]: how [`ConcordeIndex`] turns term statistics into the integer contributions the
@@ -45,12 +46,15 @@
 )]
 
 // Layers, each using only those before it: `error`; then `dataset`, `analyzer`, `metrics`;
-// then `retriever` and `scoring`; then `index`; then `run` and `report`.
+// then `retriever` and `scoring`; then `inverted`; then `index` and `rank`; then `run` and
+// `report`.
 mod analyzer;
 mod dataset;
 mod error;
 mod index;
+mod inverted;
 mod metrics;
+mod rank;
 mod report;
 mod retriever;
 mod run;
@@ -61,6 +65,7 @@ pub use dataset::{Dataset, Document, JudgedQuery};
 pub use error::EvalError;
 pub use index::ConcordeIndex;
 pub use metrics::Quality;
+pub use rank::RankIndex;
 pub use report::Report;
 pub use retriever::{Footprint, Retriever};
 pub use run::{Latency, RunConfig, RunReport, evaluate};

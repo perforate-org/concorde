@@ -9,12 +9,13 @@
 use crate::analyzer::Analyzer;
 use crate::dataset::Document;
 use crate::error::EvalError;
+use crate::inverted::{distinct_units, engine, footprint, invert, too_large};
 use crate::retriever::{Footprint, Retriever};
 use crate::scoring::{CollectionStats, Scoring};
 use concorde_index::{
     FreqVarintReader, QueryList, TfScorer, docid_block, encode_freq_varint, topk_disjunctive,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 /// One term's stored list.
 #[derive(Debug)]
@@ -36,35 +37,6 @@ pub struct ConcordeIndex<A, S> {
     stats: CollectionStats,
 }
 
-/// Postings of one term while the corpus is read: `(docid, tf)` ascending.
-type Pending = HashMap<String, Vec<(u32, u32)>>;
-
-/// Counts every document's units; returns the postings and each document's length.
-fn invert(
-    analyzer: &impl Analyzer,
-    documents: &[Document],
-) -> Result<(Pending, Vec<u32>), EvalError> {
-    let mut pending: Pending = HashMap::new();
-    let mut lengths = Vec::with_capacity(documents.len());
-    for (document, docid) in documents.iter().zip(0_u32..) {
-        let units = analyzer.analyze(document.text());
-        lengths.push(u32::try_from(units.len()).map_err(|_| too_large("document"))?);
-        let mut counts: HashMap<String, u32> = HashMap::new();
-        for unit in units {
-            let count = counts.entry(unit).or_insert(0);
-            *count = count.saturating_add(1);
-        }
-        for (unit, tf) in counts {
-            pending.entry(unit).or_default().push((docid, tf));
-        }
-    }
-    Ok((pending, lengths))
-}
-
-fn too_large(what: &str) -> EvalError {
-    EvalError::Engine(format!("{what} exceeds u32 units"))
-}
-
 impl<A: Analyzer, S: Scoring> Retriever for ConcordeIndex<A, S> {
     fn name(&self) -> String {
         format!("concorde/{}/{}", self.analyzer.name(), self.scoring.name())
@@ -75,8 +47,7 @@ impl<A: Analyzer, S: Scoring> Retriever for ConcordeIndex<A, S> {
         self.stats = CollectionStats::of_lengths(&lengths);
         self.terms = pending
             .into_iter()
-            .map(|(unit, mut postings)| {
-                postings.sort_unstable();
+            .map(|(unit, postings)| {
                 let list = self.encode(&postings, &lengths)?;
                 Ok((unit, list))
             })
@@ -85,12 +56,8 @@ impl<A: Analyzer, S: Scoring> Retriever for ConcordeIndex<A, S> {
     }
 
     fn search(&self, query: &str, k: usize) -> Result<Vec<u32>, EvalError> {
-        let mut seen = BTreeSet::new();
         let mut opened = Vec::new();
-        for unit in self.analyzer.analyze(query) {
-            if !seen.insert(unit.clone()) {
-                continue;
-            }
+        for unit in distinct_units(&self.analyzer, query) {
             let Some(list) = self.terms.get(&unit) else {
                 continue;
             };
@@ -114,19 +81,17 @@ impl<A: Analyzer, S: Scoring> Retriever for ConcordeIndex<A, S> {
     }
 
     fn footprint(&self) -> Footprint {
-        let (mut postings, mut postings_bytes, mut dictionary_bytes, mut other_bytes) =
-            (0_u64, 0_u64, 0_u64, 0_u64);
-        for (unit, list) in &self.terms {
-            postings = postings.saturating_add(u64::from(list.document_frequency));
-            postings_bytes = postings_bytes.saturating_add(bytes(list.postings.len()));
-            // The unit, plus a 4-byte document frequency an on-disk dictionary would keep.
-            dictionary_bytes = dictionary_bytes.saturating_add(bytes(unit.len()).saturating_add(4));
-            other_bytes = other_bytes.saturating_add(bytes(list.block_max.len()));
-        }
-        Footprint::new(bytes(self.terms.len()), postings)
-            .with_postings_bytes(postings_bytes)
-            .with_dictionary_bytes(dictionary_bytes)
-            .with_other_bytes(other_bytes)
+        footprint(
+            self.terms.iter().map(|(unit, list)| {
+                (
+                    unit.as_str(),
+                    list.document_frequency,
+                    list.postings.len(),
+                    list.block_max.len(),
+                )
+            }),
+            0,
+        )
     }
 }
 
@@ -171,27 +136,12 @@ impl<A: Analyzer, S: Scoring> ConcordeIndex<A, S> {
     }
 }
 
-fn engine(error: impl std::fmt::Display) -> EvalError {
-    EvalError::Engine(error.to_string())
-}
-
-fn bytes(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::analyzer::SimpleAnalyzer;
+    use crate::inverted::docs;
     use crate::scoring::{Bm25, TfSum};
-
-    fn docs(texts: &[&str]) -> Vec<Document> {
-        texts
-            .iter()
-            .enumerate()
-            .map(|(i, text)| Document::new(i.to_string(), (*text).to_owned()))
-            .collect()
-    }
 
     #[test]
     fn tf_sum_ranks_by_matched_occurrences() {
