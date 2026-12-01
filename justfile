@@ -1,4 +1,7 @@
-# Gates for the workspace: `concorde-index` and `concorde-rank`.
+# Gates for the workspace: `concorde-index`, `concorde-rank` and the `concorde-eval` harness.
+
+# The library crates; proofs and mutation testing cover these, not the harness.
+libs := "-p concorde-index -p concorde-rank"
 
 # Every gate; CI and pre-commit run this.
 gate: fmt clippy test doc deslop smells
@@ -22,16 +25,26 @@ deslop:
 test:
     cargo test --workspace --all-features
 
+# Retrieval quality and cost on the evaluation datasets (crates/concorde-eval/README.md).
+# `just fetch-datasets` once, then `just eval` (extra arguments go to `concorde-eval`).
+datasets := "target/eval-datasets"
+
+fetch-datasets *args:
+    python3 crates/concorde-eval/scripts/fetch_datasets.py {{datasets}} {{args}}
+
+eval *args:
+    cargo run --release -p concorde-eval -- --json target/eval-report.json {{args}} $(find {{datasets}} -mindepth 1 -maxdepth 1 -type d -not -name '.*' | sort)
+
 # Proofs over every input of the decoders (`#[cfg(kani)] mod proofs`). Needs Kani
 # (`cargo install --locked kani-verifier && cargo kani setup`).
 kani:
-    cargo kani --workspace
+    cargo kani {{libs}}
 
 # Every surviving mutant is a test the suite is missing.
 # A timed-out mutant hung the suite, so the tests noticed it: only a missed one (exit 2) fails.
 mutants:
     #!/usr/bin/env bash
-    cargo mutants --workspace --test-tool cargo || [ $? -eq 3 ]
+    cargo mutants {{libs}} --test-tool cargo || [ $? -eq 3 ]
 
 # Duplication and complexity (thresholds in `.qlty/qlty.toml`). `qlty smells` exits 0 even with
 # findings, so the gate counts the SARIF results and prints them before failing.

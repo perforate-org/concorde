@@ -1,0 +1,23 @@
+[package]
+name = "concorde-eval"
+version.workspace = true
+edition.workspace = true
+description = "Retrieval-quality and performance harness for full-text search: BEIR-format datasets, nDCG/recall/MRR, query latency and index footprint, with pluggable analyzers, scorings and engines."
+repository = "https://github.com/perforate-org/concorde"
+keywords = ["search", "evaluation", "ndcg", "beir", "bm25"]
+categories = ["text-processing", "development-tools::testing"]
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+readme = "README.md"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+concorde-index = { path = "../concorde-index" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"
