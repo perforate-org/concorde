@@ -2,8 +2,9 @@
 //!
 //! The driver sums integer contributions and prunes with per-block upper bounds; it never knows
 //! the model. A [`Scorer`] supplies both for one query term: what a posting contributes, and the
-//! most any posting in a docid block ([`docid_block`](crate::docid_block())) can contribute. The
-//! driver trusts the bound: a posting scoring above its block's bound may be skipped.
+//! most any posting in a block of the term's list ([`posting_block`](crate::posting_block()))
+//! can contribute. The driver trusts the bound: a posting scoring above its block's bound may be
+//! skipped.
 //!
 //! [`TfScorer`] is the model-free scorer: a constant weight plus a tf→part table, with block
 //! bounds precomputed by the caller. A model whose contribution depends on the document as well
@@ -23,7 +24,7 @@ pub trait Scorer {
     /// The contribution of `posting` to its document's score.
     fn score(&self, posting: Posting) -> u32;
 
-    /// An upper bound on [`Self::score`] over the postings in docid block `block`.
+    /// An upper bound on [`Self::score`] over the postings in block `block` of the list.
     fn block_bound(&mut self, block: usize) -> u32;
 }
 
@@ -64,7 +65,7 @@ pub struct TfScorer<'a> {
 impl<'a> TfScorer<'a> {
     /// A scorer adding `weight` plus `parts`' entry for each posting's tf.
     ///
-    /// `block_bounds[b]` bounds the contribution of any posting in docid block `b`; a block past
+    /// `block_bounds[b]` bounds the contribution of any posting in block `b` of the list; a block past
     /// the table's end is unbounded, which only disables pruning there.
     #[must_use]
     pub const fn new(weight: u32, parts: &'a TfParts, block_bounds: &'a [u32]) -> Self {

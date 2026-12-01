@@ -6,11 +6,14 @@
 //! the layer above, which weighs its postings and bounds each docid block, and contributions are
 //! summed as given (saturating at `u32::MAX`).
 //!
-//! One round either evaluates the smallest frontier docid (every list sitting on it contributes,
-//! consuming its posting in one [`PostingReader::next_step`]) or, when the heap is full and the
-//! sum of every live list's frontier-block bound cannot beat its worst hit, moves every list to
-//! the earliest next block start: no document before it can qualify, since each list contributes
-//! at most its frontier block's bound to such a document. The loop allocates nothing.
+//! Bounds are per list block (128 postings, [`posting_block`]), so each list's frontier block
+//! ends at its own docid ([`PostingReader::block_end`]). One round either evaluates the smallest
+//! frontier docid (every list sitting on it contributes, consuming its posting in one
+//! [`PostingReader::next_step`]) or, when the heap is full and the sum of every live list's
+//! frontier-block bound cannot beat its worst hit, moves every list past the earliest frontier
+//! block end: no document up to it can qualify, since each list contributes at most its frontier
+//! block's bound to such a document. When every frontier block runs to the end of its list, no
+//! remaining document can qualify. The loop allocates nothing.
 
 // Every round runs these helpers once per list and posting; left to the inliner, the driver keeps
 // some as calls and passes their `Result`s through memory.
@@ -19,7 +22,7 @@
     reason = "measured: the driver's round must inline whole"
 )]
 
-use crate::block::{docid_block, next_block_start};
+use crate::block::posting_block;
 use crate::error::CorruptPostings;
 use crate::posting::PostingReader;
 use crate::score::Scorer;
@@ -34,8 +37,8 @@ pub struct QueryList<R, S> {
     scorer: S,
     /// The reader's frontier, cached so sorting never calls the reader.
     frontier: Option<u32>,
-    /// The scorer's bound for the frontier's docid block, refreshed when the block changes so
-    /// a scorer that computes its bounds pays once per block, not once per round.
+    /// The scorer's bound for the frontier's block and the block's end, refreshed when the
+    /// block changes so a scorer that computes its bounds pays once per block, not once per round.
     bound: FrontierBound,
 }
 
@@ -44,6 +47,8 @@ pub struct QueryList<R, S> {
 struct FrontierBound {
     block: usize,
     bound: u32,
+    /// The first docid past the block; `None` when the block runs to the end of the list.
+    next: Option<u32>,
 }
 
 impl<R: PostingReader, S: Scorer> QueryList<R, S> {
@@ -58,6 +63,7 @@ impl<R: PostingReader, S: Scorer> QueryList<R, S> {
             bound: FrontierBound {
                 block: usize::MAX,
                 bound: u32::MAX,
+                next: None,
             },
         }
     }
@@ -78,10 +84,13 @@ impl<R: PostingReader, S: Scorer> QueryList<R, S> {
         usize::try_from(self.reader.len()).unwrap_or(usize::MAX)
     }
 
-    /// The first docid of the block after the frontier's.
+    /// The first docid past the frontier's block; `None` when the block runs to the end.
     #[inline(always)]
-    fn next_block(&self) -> Option<u32> {
-        self.frontier.and_then(next_block_start)
+    const fn next_block(&self) -> Option<u32> {
+        match self.frontier {
+            Some(_) => self.bound.next,
+            None => None,
+        }
     }
 
     #[inline(always)]
@@ -95,12 +104,17 @@ impl<R: PostingReader, S: Scorer> QueryList<R, S> {
     #[inline(always)]
     fn set_frontier(&mut self, frontier: Option<u32>) {
         self.frontier = frontier;
-        if let Some(docid) = frontier {
-            let block = docid_block(docid);
+        if frontier.is_some() {
+            let position = self.reader.pos();
+            let block = posting_block(position);
             if block != self.bound.block {
                 self.bound = FrontierBound {
                     block,
                     bound: self.scorer.block_bound(block),
+                    next: u32::try_from(block)
+                        .ok()
+                        .and_then(|block| self.reader.block_end(block))
+                        .and_then(|end| end.checked_add(1)),
                 };
             }
         }
@@ -245,7 +259,7 @@ enum Round {
     Done,
 }
 
-/// Skips every list of `active` to the earliest next block start when no document before it
+/// Skips every list of `active` past the earliest frontier block end when no document up to it
 /// can meet `threshold`.
 #[inline(always)]
 fn prune<R: PostingReader, S: Scorer>(
@@ -260,7 +274,7 @@ fn prune<R: PostingReader, S: Scorer>(
     if can_reach(active, required) {
         return Ok(Round::Evaluate);
     }
-    // Every list in the last block of the docid space leaves nothing to skip to.
+    // Every frontier block running to the end of its list leaves nothing that can qualify.
     let Some(jump) = active.iter().filter_map(QueryList::next_block).min() else {
         return Ok(Round::Done);
     };

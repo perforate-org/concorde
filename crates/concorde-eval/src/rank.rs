@@ -66,14 +66,14 @@ impl<A: Analyzer> RankIndex<A> {
 fn encode(postings: &[(u32, u32)], lengths: &[u32]) -> Result<RankList, EvalError> {
     let mut impacts = ImpactsBuf::new();
     let (docids, tfs): (Vec<u32>, Vec<u32>) = postings.iter().copied().unzip();
-    for &(docid, tf) in postings {
+    for (position, &(docid, tf)) in (0u32..).zip(postings) {
         let length = usize::try_from(docid)
             .ok()
             .and_then(|at| lengths.get(at))
             .copied()
             .unwrap_or(u32::MAX);
         impacts.record(
-            docid,
+            position,
             u8::try_from(tf).unwrap_or(u8::MAX),
             FieldNorm::from_len(length),
         );

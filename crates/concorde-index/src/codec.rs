@@ -1,11 +1,15 @@
 //! Delta-varint posting lists, with or without term frequencies.
 //!
 //! ```text
-//! count:        u32 LE                       // postings in the list
-//! per posting:  gap as LEB128 u32            // the first posting's docid, then the difference
-//!               [tf as one u8]               // frequency layout only; capped at 255
-//! skip trailer: see `skip`                   // frequency entries add the block's posting count
+//! count:         u32 LE                  // postings in the list
+//! per posting:   gap as LEB128            // the first posting's docid, then the difference
+//!   frequency:   (gap << 1 | tf == 1) as LEB128, then tf as one u8 unless it is 1 (capped at 255)
+//! skip trailer:  see `skip`               // only when the list has more than one block
 //! ```
+//!
+//! Most postings have tf 1, so the frequency layout folds that case into the gap's low bit (the
+//! layout Lucene uses) and pays a frequency byte only for the others. A folded gap needs 33
+//! bits, still five LEB128 bytes at most.
 //!
 //! Gaps are strictly positive, so a decoded list is strictly increasing. Sequential reads never
 //! touch the trailer; [`PostingReader::advance`] uses it to jump to the block that can hold its
@@ -20,6 +24,7 @@
 )]
 mod skip;
 
+use crate::block::block_start;
 use crate::error::{AppendError, CorruptPostings, EncodeError};
 use crate::posting::{Posting, PostingReader};
 use alloc::vec::Vec;
@@ -96,8 +101,15 @@ fn append(list: &[u8], layout: Layout, docid: u32, tf: u8) -> Result<Vec<u8>, Ap
         .first_chunk::<4>()
         .map(|&header| u32::from_le_bytes(header))
         .ok_or(CorruptPostings::Truncated { len: list.len() })?;
-    let (skip, payload_end) = SkipIndex::parse(list, count, layout)?;
-    let (mut skips, last_docid) = skip.resume(list, count)?;
+    let (skip, payload_end) = SkipIndex::parse(list, count)?;
+    // A one-block list has no trailer to resume from: its last docid is at most 128 postings
+    // into the payload.
+    let (mut skips, last_docid) = if let Some(resumed) = skip.resume(list)? {
+        resumed
+    } else {
+        let final_docid = final_docid(list, layout)?;
+        (SkipBuilder::one_block(final_docid), final_docid)
+    };
     let position = usize::try_from(count).map_err(|_| EncodeError::TooLarge)?;
     let gap = docid
         .checked_sub(last_docid)
@@ -111,13 +123,25 @@ fn append(list: &[u8], layout: Layout, docid: u32, tf: u8) -> Result<Vec<u8>, Ap
     out.extend_from_slice(&extended.to_le_bytes());
     out.extend_from_slice(payload);
     skips.posting(position, out.len(), docid)?;
-    write_leb128(&mut out, gap);
-    match layout {
-        Layout::DocidsOnly => {}
-        Layout::WithTf => out.push(tf),
-    }
-    skips.finish(&mut out, layout)?;
+    layout.write_posting(&mut out, gap, tf);
+    skips.finish(&mut out)?;
     Ok(out)
+}
+
+/// The last docid of `list`, decoded from its payload.
+fn final_docid(list: &[u8], layout: Layout) -> Result<u32, CorruptPostings> {
+    fn decode_all<L: Fixed>(list: &[u8]) -> Result<u32, CorruptPostings> {
+        let mut cursor = Cursor::<L>::open(list)?;
+        let mut seen = None;
+        while let Some(posting) = cursor.next_step()? {
+            seen = Some(posting.docid());
+        }
+        seen.ok_or(CorruptPostings::Truncated { len: list.len() })
+    }
+    match layout {
+        Layout::DocidsOnly => decode_all::<DocidsOnly>(list),
+        Layout::WithTf => decode_all::<WithTf>(list),
+    }
 }
 
 fn encode(
@@ -142,18 +166,14 @@ fn encode(
                 .ok_or(EncodeError::NotIncreasing { index })?,
         };
         skips.posting(index, out.len(), docid)?;
-        write_leb128(&mut out, gap);
-        match layout {
-            Layout::DocidsOnly => {}
-            Layout::WithTf => out.push(tf_at(index)?),
-        }
+        layout.write_posting(&mut out, gap, tf_at(index)?);
         prev = Some(docid);
     }
-    skips.finish(&mut out, layout)?;
+    skips.finish(&mut out)?;
     Ok(out)
 }
 
-fn write_leb128(out: &mut Vec<u8>, mut value: u32) {
+fn write_leb128(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let low = value.to_le_bytes().first().map_or(0, |&byte| byte & 0x7F);
         value >>= 7;
@@ -165,18 +185,17 @@ fn write_leb128(out: &mut Vec<u8>, mut value: u32) {
     }
 }
 
-/// The byte at `offset` of `data`, which must lie below `end`.
 /// The varint at the front of `window` and its length in bytes; `None` when it is longer than
-/// five bytes or exceeds 32 bits, cases [`read_leb128`] reports.
+/// five bytes or its fifth byte exceeds `top`, cases [`read_leb128`] reports.
 #[inline(always)]
-fn leb128_in(window: &[u8; 6]) -> Option<(u32, usize)> {
-    let mut value = 0u32;
+fn leb128_in(window: &[u8; 6], top: u8) -> Option<(u64, usize)> {
+    let mut value = 0u64;
     for (shift, (len, &byte)) in [0u32, 7, 14, 21, 28].into_iter().zip((1..).zip(window)) {
-        // The fifth byte carries the top four bits and ends the varint.
-        if shift == 28 && byte > 0x0F {
+        // The fifth byte carries the top bits and ends the varint.
+        if shift == 28 && byte > top {
             return None;
         }
-        value |= u32::from(byte & 0x7F) << shift;
+        value |= u64::from(byte & 0x7F) << shift;
         if byte & 0x80 == 0 {
             return Some((value, len));
         }
@@ -191,16 +210,23 @@ fn byte_at(data: &[u8], offset: usize, end: usize) -> Result<u8, CorruptPostings
         .ok_or(CorruptPostings::PayloadTruncated { offset })
 }
 
-/// The LEB128 `u32` at `offset` of `data`, read below `end`, and the offset after it.
-fn read_leb128(data: &[u8], offset: usize, end: usize) -> Result<(u32, usize), CorruptPostings> {
-    let mut value = 0u32;
+/// The byte at `offset` of `data`, which must lie below `end`.
+/// The LEB128 value at `offset` of `data`, read below `end`, and the offset after it; its fifth
+/// byte may not exceed `top`.
+fn read_leb128(
+    data: &[u8],
+    offset: usize,
+    end: usize,
+    top: u8,
+) -> Result<(u64, usize), CorruptPostings> {
+    let mut value = 0u64;
     let mut at = offset;
     for shift in [0, 7, 14, 21, 28] {
         let byte = byte_at(data, at, end)?;
         at = at.saturating_add(1);
-        let bits = u32::from(byte & 0x7F);
-        // The fifth byte carries the top four bits and ends the varint.
-        if shift == 28 && byte > 0x0F {
+        let bits = u64::from(byte & 0x7F);
+        // The fifth byte carries the top bits and ends the varint.
+        if shift == 28 && byte > top {
             break;
         }
         value |= bits << shift;
@@ -219,11 +245,41 @@ enum Layout {
 }
 
 impl Layout {
-    /// Bytes per skip entry.
-    const fn entry_bytes(self) -> usize {
+    /// The largest fifth byte of a posting's varint: a gap fits 32 bits, a folded gap 33.
+    const fn varint_top(self) -> u8 {
         match self {
-            Self::DocidsOnly => 8,
-            Self::WithTf => 12,
+            Self::DocidsOnly => 0x0F,
+            Self::WithTf => 0x1F,
+        }
+    }
+
+    /// Writes one posting: its gap, and in the frequency layout its tf folded or after it.
+    fn write_posting(self, out: &mut Vec<u8>, gap: u32, tf: u8) {
+        match self {
+            Self::DocidsOnly => write_leb128(out, u64::from(gap)),
+            Self::WithTf => {
+                let single = tf == 1;
+                write_leb128(out, u64::from(gap) << 1 | u64::from(single));
+                if !single {
+                    out.push(tf);
+                }
+            }
+        }
+    }
+
+    /// Splits a posting's varint into its gap, and, when the frequency is folded in or absent,
+    /// its tf; `Err(gap)` when a tf byte follows. `None` when the gap exceeds 32 bits.
+    fn split(self, value: u64) -> Option<Result<(u32, u8), u32>> {
+        match self {
+            Self::DocidsOnly => u32::try_from(value).ok().map(|gap| Ok((gap, 1))),
+            Self::WithTf => {
+                let gap = u32::try_from(value >> 1).ok()?;
+                Some(if value & 1 == 1 {
+                    Ok((gap, 1))
+                } else {
+                    Err(gap)
+                })
+            }
         }
     }
 }
@@ -273,7 +329,7 @@ impl<'a, L: Fixed> Cursor<'a, L> {
             .first_chunk::<4>()
             .map(|&header| u32::from_le_bytes(header))
             .ok_or(CorruptPostings::Truncated { len: data.len() })?;
-        let (skip, payload_end) = SkipIndex::parse(data, count, L::LAYOUT)?;
+        let (skip, payload_end) = SkipIndex::parse(data, count)?;
         Ok(Self {
             data,
             layout: PhantomData,
@@ -293,8 +349,13 @@ impl<'a, L: Fixed> Cursor<'a, L> {
         Ok(byte)
     }
 
-    fn leb128(&mut self) -> Result<u32, CorruptPostings> {
-        let (value, next) = read_leb128(self.data, self.offset, self.payload_end)?;
+    fn leb128(&mut self) -> Result<u64, CorruptPostings> {
+        let (value, next) = read_leb128(
+            self.data,
+            self.offset,
+            self.payload_end,
+            L::LAYOUT.varint_top(),
+        )?;
         self.offset = next;
         Ok(value)
     }
@@ -335,19 +396,19 @@ impl<'a, L: Fixed> Cursor<'a, L> {
             .data
             .get(self.offset..self.payload_end)?
             .first_chunk::<6>()?;
-        let (gap, mut used) = leb128_in(window)?;
+        let (value, mut used) = leb128_in(window, L::LAYOUT.varint_top())?;
+        let (gap, tf) = match L::LAYOUT.split(value)? {
+            Ok(folded) => folded,
+            Err(gap) => {
+                let tf = *window.get(used)?;
+                used = used.checked_add(1)?;
+                (gap, tf)
+            }
+        };
         let docid = match self.pos {
             0 => gap,
             _ if gap == 0 => return None,
             _ => self.prev.checked_add(gap)?,
-        };
-        let tf = match L::LAYOUT {
-            Layout::DocidsOnly => 1,
-            Layout::WithTf => {
-                let tf = *window.get(used)?;
-                used = used.checked_add(1)?;
-                tf
-            }
         };
         self.offset = self.offset.checked_add(used)?;
         self.prev = docid;
@@ -358,17 +419,21 @@ impl<'a, L: Fixed> Cursor<'a, L> {
     #[cold]
     #[inline(never)]
     fn decode_checked(&mut self) -> Result<Posting, CorruptPostings> {
-        let gap = self.leb128()?;
+        let offset = self.offset;
+        let value = self.leb128()?;
+        let (gap, tf) = match L::LAYOUT
+            .split(value)
+            .ok_or(CorruptPostings::VarintOverflow { offset })?
+        {
+            Ok(folded) => folded,
+            Err(gap) => (gap, self.byte()?),
+        };
         let docid = if self.pos == 0 {
             Some(gap)
         } else {
             self.prev.checked_add(gap).filter(|_| gap > 0)
         };
         let docid = docid.ok_or(CorruptPostings::BadGap { position: self.pos })?;
-        let tf = match L::LAYOUT {
-            Layout::DocidsOnly => 1,
-            Layout::WithTf => self.byte()?,
-        };
         self.prev = docid;
         Ok(Posting::new(docid, tf))
     }
@@ -430,6 +495,14 @@ macro_rules! posting_reader {
             #[inline(always)]
             fn pos(&self) -> u32 {
                 self.0.pos
+            }
+
+            fn block_end(&self, block: u32) -> Option<u32> {
+                let next = block.checked_add(1)?;
+                if block_start(next)? >= self.0.count {
+                    return None;
+                }
+                self.0.skip.block_end(self.0.data, block)
             }
 
             #[inline(always)]
@@ -494,8 +567,12 @@ mod tests {
     proptest! {
         #[test]
         fn the_varint_fast_path_agrees_with_the_checked_read(window in any::<[u8; 6]>()) {
-            let checked = read_leb128(&window, 0, window.len()).ok().filter(|&(_, len)| len <= 5);
-            prop_assert_eq!(leb128_in(&window), checked);
+            for top in [Layout::DocidsOnly.varint_top(), Layout::WithTf.varint_top()] {
+                let checked = read_leb128(&window, 0, window.len(), top)
+                    .ok()
+                    .filter(|&(_, len)| len <= 5);
+                prop_assert_eq!(leb128_in(&window, top), checked);
+            }
         }
 
         #[test]
@@ -529,18 +606,48 @@ mod tests {
 
     #[test]
     fn leb128_round_trips_at_every_width() {
-        for value in [0, 1, 127, 128, 16_383, 16_384, 1 << 21, 1 << 28, u32::MAX] {
+        let top = Layout::WithTf.varint_top();
+        for value in [
+            0,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            1 << 21,
+            1 << 28,
+            u64::from(u32::MAX),
+            (1 << 33) - 1,
+        ] {
             let mut out = Vec::new();
             write_leb128(&mut out, value);
-            assert_eq!(read_leb128(&out, 0, out.len()), Ok((value, out.len())));
+            assert_eq!(read_leb128(&out, 0, out.len(), top), Ok((value, out.len())));
             // One byte short of the end is a truncation.
             assert_eq!(
-                read_leb128(&out, 0, out.len() - 1),
+                read_leb128(&out, 0, out.len() - 1, top),
                 Err(CorruptPostings::PayloadTruncated {
                     offset: out.len() - 1
                 })
             );
         }
+        // A 33-bit value overflows a plain gap.
+        let mut out = Vec::new();
+        write_leb128(&mut out, 1 << 32);
+        let plain = Layout::DocidsOnly.varint_top();
+        assert_eq!(
+            read_leb128(&out, 0, out.len(), plain),
+            Err(CorruptPostings::VarintOverflow { offset: 0 })
+        );
+    }
+
+    #[test]
+    fn a_folded_gap_splits_into_gap_and_tf() {
+        assert_eq!(Layout::WithTf.split(7 << 1 | 1), Some(Ok((7, 1))));
+        assert_eq!(Layout::WithTf.split(7 << 1), Some(Err(7)));
+        assert_eq!(Layout::WithTf.split((1 << 33) - 1), Some(Ok((u32::MAX, 1))));
+        assert_eq!(Layout::WithTf.split(1 << 33), None);
+        assert_eq!(Layout::DocidsOnly.split(7), Some(Ok((7, 1))));
+        assert_eq!(Layout::DocidsOnly.split(1 << 32), None);
     }
 }
 
@@ -549,15 +656,17 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// Every `u32` round-trips through LEB128 in at most five bytes.
+    /// Every folded gap (33 bits) round-trips through LEB128 in at most five bytes.
     #[kani::proof]
     #[kani::unwind(7)]
     fn leb128_round_trips() {
-        let value: u32 = kani::any();
+        let value: u64 = kani::any();
+        kani::assume(value < 1 << 33);
         let mut out = Vec::new();
         write_leb128(&mut out, value);
         assert!(out.len() <= 5);
-        assert!(read_leb128(&out, 0, out.len()) == Ok((value, out.len())));
+        let top = Layout::WithTf.varint_top();
+        assert!(read_leb128(&out, 0, out.len(), top) == Ok((value, out.len())));
     }
 
     /// Decoding any five bytes is total, and a success consumes what it reports.
@@ -567,7 +676,8 @@ mod proofs {
         let bytes: [u8; 5] = kani::any();
         let end: usize = kani::any();
         kani::assume(end <= 5);
-        if let Ok((_, next)) = read_leb128(&bytes, 0, end) {
+        let top: u8 = kani::any();
+        if let Ok((_, next)) = read_leb128(&bytes, 0, end, top) {
             assert!(next >= 1 && next <= end);
         }
     }

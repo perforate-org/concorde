@@ -1,29 +1,23 @@
-//! Logical blocks: the 128-wide granularity shared by the skip index and block-max bounds.
+//! Logical blocks: the 128-posting granularity shared by the skip index and block-max bounds.
 //!
-//! Two block spaces use the same width. The skip index blocks a list by *position* (postings
-//! `0..128`, `128..256`, ...); block-max bounds block the *docid space* (docids `0..128`, ...),
-//! so a bound table is indexed by [`docid_block`] whatever the list's density.
+//! A list is blocked by *position*: postings `0..128`, `128..256`, and so on. The skip index has
+//! an entry per block, and a block-max bound table an entry per block, indexed by
+//! [`posting_block`]. Blocking by position rather than by docid keeps a bound table as long as
+//! the list divided by 128, whatever docids the list spans: a list of 100 postings scattered over
+//! a million documents needs one bound, not one per stretch of docids it touches.
 
-/// Postings per skip block, and docids per block-max bound.
+/// Postings per block.
 pub const LOGICAL_BLOCK_SIZE: u32 = 1 << BLOCK_SHIFT;
 
 /// `log2(LOGICAL_BLOCK_SIZE)`: blocks are found by shifting, never by dividing.
 const BLOCK_SHIFT: u32 = 7;
 
-/// The docid block holding `docid`: its index in a block-max bound table.
+/// The block holding the posting at `position` (0-based) of its list: its index in a block-max
+/// bound table.
 #[must_use]
-pub fn docid_block(docid: u32) -> usize {
+pub fn posting_block(position: u32) -> usize {
     // Lossless wherever `usize` has 32 bits; a narrower target saturates past every table.
-    usize::try_from(docid >> BLOCK_SHIFT).unwrap_or(usize::MAX)
-}
-
-/// The first docid of the block after `docid`'s, or `None` in the last block of the docid
-/// space.
-pub(crate) const fn next_block_start(docid: u32) -> Option<u32> {
-    match (docid >> BLOCK_SHIFT).checked_add(1) {
-        Some(next) => next.checked_mul(LOGICAL_BLOCK_SIZE),
-        None => None,
-    }
+    usize::try_from(position >> BLOCK_SHIFT).unwrap_or(usize::MAX)
 }
 
 /// Skip blocks covering a list of `postings` postings.
@@ -42,15 +36,10 @@ mod tests {
 
     #[test]
     fn block_arithmetic() {
-        assert_eq!(docid_block(0), 0);
-        assert_eq!(docid_block(127), 0);
-        assert_eq!(docid_block(128), 1);
-        assert_eq!(docid_block(u32::MAX), 0x01FF_FFFF);
-        assert_eq!(next_block_start(0), Some(128));
-        assert_eq!(next_block_start(127), Some(128));
-        assert_eq!(next_block_start(128), Some(256));
-        assert_eq!(next_block_start(u32::MAX - 128), Some(u32::MAX - 127));
-        assert_eq!(next_block_start(u32::MAX - 127), None);
+        assert_eq!(posting_block(0), 0);
+        assert_eq!(posting_block(127), 0);
+        assert_eq!(posting_block(128), 1);
+        assert_eq!(posting_block(u32::MAX), 0x01FF_FFFF);
         assert_eq!(blocks_for(0), 0);
         assert_eq!(blocks_for(1), 1);
         assert_eq!(blocks_for(128), 1);
@@ -65,18 +54,13 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// The next block starts after `docid`, on a block boundary, one block later.
+    /// A block holds exactly the 128 positions from its start.
     #[kani::proof]
-    fn next_block_start_is_the_following_boundary() {
-        let docid: u32 = kani::any();
-        match next_block_start(docid) {
-            Some(start) => {
-                assert!(start > docid);
-                assert!(start % LOGICAL_BLOCK_SIZE == 0);
-                assert!(start - docid <= LOGICAL_BLOCK_SIZE);
-                assert!(docid_block(start) == docid_block(docid) + 1);
-            }
-            None => assert!(docid_block(docid) == docid_block(u32::MAX)),
-        }
+    fn a_block_starts_at_its_first_position() {
+        let position: u32 = kani::any();
+        let block = u32::try_from(posting_block(position)).unwrap();
+        let start = block_start(block).unwrap();
+        assert!(start <= position && position - start < LOGICAL_BLOCK_SIZE);
+        assert!(blocks_for(position.saturating_add(1)) == block + 1);
     }
 }

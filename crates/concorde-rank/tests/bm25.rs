@@ -18,8 +18,8 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use concorde_index::{
-    CorruptPostings, FreqVarintReader, Posting, PostingReader, QueryList, Scorer, docid_block,
-    encode_freq_varint, topk_disjunctive,
+    CorruptPostings, FreqVarintReader, Posting, PostingReader, QueryList, Scorer,
+    encode_freq_varint, posting_block, topk_disjunctive,
 };
 use concorde_rank::{
     B, Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, ImpactsBuf, K1, Norms, SCORE_SCALE,
@@ -51,8 +51,8 @@ impl Corpus {
 
     fn impacts(&self, postings: &[(u32, u8)]) -> ImpactsBuf {
         let mut impacts = ImpactsBuf::new();
-        for &(docid, tf) in postings {
-            impacts.record(docid, tf, FieldNorm::from_len(self.lens[docid as usize]));
+        for (position, &(docid, tf)) in (0..).zip(postings) {
+            impacts.record(position, tf, FieldNorm::from_len(self.lens[docid as usize]));
         }
         impacts
     }
@@ -107,9 +107,10 @@ fn check(corpus: &Corpus, params: Bm25Params, k: usize) -> Result<(), TestCaseEr
         .collect();
     for (postings, scorer) in corpus.terms.iter().zip(&scorers) {
         let mut scorer = scorer.clone();
-        for &(docid, tf) in postings {
+        for (position, &(docid, tf)) in (0..).zip(postings) {
             prop_assert!(
-                scorer.score(Posting::new(docid, tf)) <= scorer.block_bound(docid_block(docid))
+                scorer.score(Posting::new(docid, tf))
+                    <= scorer.block_bound(posting_block(position))
             );
         }
     }
@@ -257,6 +258,10 @@ impl<R: PostingReader> PostingReader for Counting<R> {
 
     fn pos(&self) -> u32 {
         self.inner.pos()
+    }
+
+    fn block_end(&self, block: u32) -> Option<u32> {
+        self.inner.block_end(block)
     }
 
     fn peek(&mut self) -> Result<Option<u32>, CorruptPostings> {

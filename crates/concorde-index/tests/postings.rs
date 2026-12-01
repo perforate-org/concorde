@@ -75,26 +75,31 @@ fn round_trips_every_shape() {
 
 #[test]
 fn wire_layout_is_pinned() {
-    // count, gaps 3 and 6, one level-0 and one level-1 entry {last 9, offset 4}, block count.
-    let plain: Vec<u8> = [
-        &[2, 0, 0, 0, 3, 6][..],
-        &[9, 0, 0, 0, 4, 0, 0, 0],
-        &[9, 0, 0, 0, 4, 0, 0, 0],
-        &[1, 0, 0, 0],
-    ]
-    .concat();
-    assert_eq!(encode_varint(&[3, 9]).unwrap(), plain);
-    // Each gap is followed by its tf (300 capped at 255); entries add the posting count.
-    let freq: Vec<u8> = [
-        &[2, 0, 0, 0, 3, 1, 6, 255][..],
-        &[9, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0],
-        &[9, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0],
-        &[1, 0, 0, 0],
-    ]
-    .concat();
-    assert_eq!(encode_freq_varint(&[3, 9], &[1, 300]).unwrap(), freq);
+    // A one-block list is the count and the gaps 3 and 6: no trailer.
+    assert_eq!(encode_varint(&[3, 9]).unwrap(), [2, 0, 0, 0, 3, 6]);
+    // tf 1 folds into the gap's low bit (3 << 1 | 1 = 7); any other tf (300 capped at 255)
+    // follows its gap (6 << 1 = 12).
+    assert_eq!(
+        encode_freq_varint(&[3, 9], &[1, 300]).unwrap(),
+        [2, 0, 0, 0, 7, 12, 255]
+    );
     // A multi-byte varint: 300 = 0b10_0101100.
     assert_eq!(encode_varint(&[300]).unwrap()[4..6], [0xAC, 0x02]);
+    // Two blocks: docids 0..129 are a 0 then 128 gaps of 1. The trailer has level-0 entries
+    // {last 127, offset 4} and {last 128, offset 132}, one level-1 entry {last 128, offset 4}
+    // and the block count.
+    let docids: Vec<u32> = (0..129).collect();
+    let two = encode_varint(&docids).unwrap();
+    let trailer: Vec<u8> = [
+        &[127, 0, 0, 0, 4, 0, 0, 0][..],
+        &[128, 0, 0, 0, 132, 0, 0, 0],
+        &[128, 0, 0, 0, 4, 0, 0, 0],
+        &[2, 0, 0, 0],
+    ]
+    .concat();
+    assert_eq!(two[..4], [129, 0, 0, 0]);
+    assert_eq!(two[4..133], [[0].as_slice(), &[1; 128]].concat());
+    assert_eq!(two[133..], trailer);
 }
 
 #[test]
@@ -158,7 +163,7 @@ fn malformed_headers_and_trailers_fail_closed() {
         VarintReader::new(&huge).unwrap_err(),
         CorruptPostings::TrailerOverlap
     );
-    // A trailer that is the plain layout read with the frequency layout's entry width.
+    // A plain list read with the frequency layout: its gaps of 1 fold to gaps of 0.
     let plain = encode_varint(&(0..5000).collect::<Vec<u32>>()).unwrap();
     assert!(
         FreqVarintReader::new(&plain).is_err()
@@ -203,11 +208,8 @@ fn damaged_payloads_fail_at_the_first_bad_read() {
         reader.next(),
         Err(CorruptPostings::PayloadTruncated { offset: 6 })
     );
-    // A term frequency byte missing at the payload's end.
-    let freq = encode_freq_varint(&[3], &[1]).unwrap();
-    let mut short = freq[..4].to_vec();
-    short.push(3);
-    short.extend_from_slice(&freq[6..]);
+    // A term frequency byte missing at the payload's end: gap 3 without the tf-1 bit.
+    let short = [1, 0, 0, 0, 3 << 1];
     let mut reader = FreqVarintReader::new(&short).unwrap();
     assert_eq!(
         reader.tf(),
@@ -394,12 +396,12 @@ fn appending_one_at_a_time_rebuilds_every_prefix() {
 /// way they can fall apart is refused on its own.
 #[test]
 fn appending_refuses_trailer_entries_that_do_not_climb() {
-    // Three blocks (300 postings) and one stride, 12-byte entries: level 0 starts 52 bytes
+    // Three blocks (300 postings) and one stride, 8-byte entries: level 0 starts 36 bytes
     // before the end (3 + 1 entries and the block count).
     let docids: Vec<u32> = (0..300).map(|i| i * 2 + 1).collect();
     let list = encode_freq_varint(&docids, &tfs_for(&docids)).unwrap();
-    let level0 = list.len() - 52;
-    let field = |block: usize, offset: usize| level0 + block * 12 + offset;
+    let level0 = list.len() - 36;
+    let field = |block: usize, offset: usize| level0 + block * 8 + offset;
     let set = |block: usize, offset: usize, value: u32| {
         let mut damaged = list.clone();
         let at = field(block, offset);
@@ -440,12 +442,15 @@ fn appending_rejects_a_docid_that_does_not_increase_and_damaged_lists() {
         append_freq_varint(&list[..3], 10, 1),
         Err(AppendError::Corrupt(CorruptPostings::Truncated { len: 3 }))
     );
-    // A plain list read with the frequency layout's trailer width.
-    let plain = encode_varint(&(0..5000).collect::<Vec<u32>>()).unwrap();
-    assert!(matches!(
-        append_freq_varint(&plain, 6000, 1),
-        Err(AppendError::Corrupt(_))
-    ));
+    // A one-block list is decoded to find its last docid, so damage there is refused.
+    let mut damaged = list;
+    damaged[5] = 0;
+    assert_eq!(
+        append_freq_varint(&damaged, 10, 1),
+        Err(AppendError::Corrupt(CorruptPostings::BadGap {
+            position: 1
+        }))
+    );
     for error in [
         AppendError::Corrupt(CorruptPostings::TrailerOverlap),
         AppendError::Encode(EncodeError::TooLarge),

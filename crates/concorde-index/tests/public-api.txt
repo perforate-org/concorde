@@ -45,6 +45,7 @@ impl<'a> concorde_index::FreqVarintReader<'a>
 pub fn concorde_index::FreqVarintReader<'a>::new(&'a [u8]) -> core::result::Result<Self, concorde_index::CorruptPostings>
 impl concorde_index::PostingReader for concorde_index::FreqVarintReader<'_>
 pub fn concorde_index::FreqVarintReader<'_>::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
+pub fn concorde_index::FreqVarintReader<'_>::block_end(&self, u32) -> core::option::Option<u32>
 pub fn concorde_index::FreqVarintReader<'_>::is_empty(&self) -> bool
 pub fn concorde_index::FreqVarintReader<'_>::is_exhausted(&self) -> bool
 pub fn concorde_index::FreqVarintReader<'_>::len(&self) -> u32
@@ -66,6 +67,7 @@ impl<'a> concorde_index::PlainReader<'a>
 pub const fn concorde_index::PlainReader<'a>::new(&'a [u32]) -> Self
 impl concorde_index::PostingReader for concorde_index::PlainReader<'_>
 pub fn concorde_index::PlainReader<'_>::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
+pub fn concorde_index::PlainReader<'_>::block_end(&self, u32) -> core::option::Option<u32>
 pub fn concorde_index::PlainReader<'_>::is_empty(&self) -> bool
 pub fn concorde_index::PlainReader<'_>::is_exhausted(&self) -> bool
 pub fn concorde_index::PlainReader<'_>::len(&self) -> u32
@@ -100,6 +102,7 @@ impl<'a> concorde_index::VarintReader<'a>
 pub fn concorde_index::VarintReader<'a>::new(&'a [u8]) -> core::result::Result<Self, concorde_index::CorruptPostings>
 impl concorde_index::PostingReader for concorde_index::VarintReader<'_>
 pub fn concorde_index::VarintReader<'_>::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
+pub fn concorde_index::VarintReader<'_>::block_end(&self, u32) -> core::option::Option<u32>
 pub fn concorde_index::VarintReader<'_>::is_empty(&self) -> bool
 pub fn concorde_index::VarintReader<'_>::is_exhausted(&self) -> bool
 pub fn concorde_index::VarintReader<'_>::len(&self) -> u32
@@ -111,6 +114,7 @@ pub fn concorde_index::VarintReader<'_>::tf(&mut self) -> core::result::Result<c
 pub const concorde_index::LOGICAL_BLOCK_SIZE: u32
 pub trait concorde_index::PostingReader
 pub fn concorde_index::PostingReader::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
+pub fn concorde_index::PostingReader::block_end(&self, u32) -> core::option::Option<u32>
 pub fn concorde_index::PostingReader::is_empty(&self) -> bool
 pub fn concorde_index::PostingReader::is_exhausted(&self) -> bool
 pub fn concorde_index::PostingReader::len(&self) -> u32
@@ -121,6 +125,7 @@ pub fn concorde_index::PostingReader::pos(&self) -> u32
 pub fn concorde_index::PostingReader::tf(&mut self) -> core::result::Result<core::option::Option<u8>, concorde_index::CorruptPostings>
 impl concorde_index::PostingReader for concorde_index::FreqVarintReader<'_>
 pub fn concorde_index::FreqVarintReader<'_>::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
+pub fn concorde_index::FreqVarintReader<'_>::block_end(&self, u32) -> core::option::Option<u32>
 pub fn concorde_index::FreqVarintReader<'_>::is_empty(&self) -> bool
 pub fn concorde_index::FreqVarintReader<'_>::is_exhausted(&self) -> bool
 pub fn concorde_index::FreqVarintReader<'_>::len(&self) -> u32
@@ -131,6 +136,7 @@ pub fn concorde_index::FreqVarintReader<'_>::pos(&self) -> u32
 pub fn concorde_index::FreqVarintReader<'_>::tf(&mut self) -> core::result::Result<core::option::Option<u8>, concorde_index::CorruptPostings>
 impl concorde_index::PostingReader for concorde_index::PlainReader<'_>
 pub fn concorde_index::PlainReader<'_>::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
+pub fn concorde_index::PlainReader<'_>::block_end(&self, u32) -> core::option::Option<u32>
 pub fn concorde_index::PlainReader<'_>::is_empty(&self) -> bool
 pub fn concorde_index::PlainReader<'_>::is_exhausted(&self) -> bool
 pub fn concorde_index::PlainReader<'_>::len(&self) -> u32
@@ -141,6 +147,7 @@ pub fn concorde_index::PlainReader<'_>::pos(&self) -> u32
 pub fn concorde_index::PlainReader<'_>::tf(&mut self) -> core::result::Result<core::option::Option<u8>, concorde_index::CorruptPostings>
 impl concorde_index::PostingReader for concorde_index::VarintReader<'_>
 pub fn concorde_index::VarintReader<'_>::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::CorruptPostings>
+pub fn concorde_index::VarintReader<'_>::block_end(&self, u32) -> core::option::Option<u32>
 pub fn concorde_index::VarintReader<'_>::is_empty(&self) -> bool
 pub fn concorde_index::VarintReader<'_>::is_exhausted(&self) -> bool
 pub fn concorde_index::VarintReader<'_>::len(&self) -> u32
@@ -157,7 +164,7 @@ pub fn concorde_index::TfScorer<'_>::block_bound(&mut self, usize) -> u32
 pub fn concorde_index::TfScorer<'_>::score(&self, concorde_index::Posting) -> u32
 pub fn concorde_index::append_freq_varint(&[u8], u32, u32) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::AppendError>
 pub fn concorde_index::append_varint(&[u8], u32) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::AppendError>
-pub fn concorde_index::docid_block(u32) -> usize
 pub fn concorde_index::encode_freq_varint(&[u32], &[u32]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::EncodeError>
 pub fn concorde_index::encode_varint(&[u32]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::EncodeError>
+pub fn concorde_index::posting_block(u32) -> usize
 pub fn concorde_index::topk_disjunctive<R: concorde_index::PostingReader, S: concorde_index::Scorer>(&mut [concorde_index::QueryList<R, S>], usize) -> core::result::Result<alloc::vec::Vec<concorde_index::Hit>, concorde_index::CorruptPostings>
