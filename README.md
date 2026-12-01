@@ -59,6 +59,10 @@ wire layout byte for byte.
 `just gate` runs fmt, clippy, tests, docs, deslop-please and qlty; `just kani` the proofs and
 `just mutants` mutation testing.
 
+`crates/concorde-eval` measures ranking quality and cost on a mixed English and Japanese
+dataset suite (`just fetch-datasets`, then `just eval`); see its
+[README](crates/concorde-eval/README.md).
+
 ## Origin and license
 
 Extracted from [Gleaph](https://github.com/perforate-org/gleaph)'s `ic-stable-text-postings`;

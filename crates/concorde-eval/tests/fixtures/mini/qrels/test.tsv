@@ -1,0 +1,12 @@
+query-id	corpus-id	score
+q1	en-rust	2
+q1	ja-rust	1
+q2	en-inverted	2
+q2	ja-tenchi	1
+q3	ja-tenchi	2
+q3	ja-zenbun	1
+q3	mixed-db	1
+q4	ja-zenbun	2
+q5	ja-sushi	1
+q5	missing-doc	1
+q2	en-gc	0

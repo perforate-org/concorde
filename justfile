@@ -1,4 +1,4 @@
-# Gates for `concorde-index`.
+# Gates for the workspace: `concorde-index` and the `concorde-eval` harness.
 
 crate := "concorde-index"
 
@@ -9,20 +9,31 @@ fmt:
     cargo fmt --all --check
 
 clippy:
-    cargo clippy -p {{crate}} --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # The modules' documentation is the specification: every link in it must resolve.
 doc:
-    RUSTDOCFLAGS="-D warnings" cargo doc -p {{crate}} --all-features --document-private-items --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --document-private-items --no-deps
 
 # Architecture: modules depend one way, stay deep, and keep their fields to themselves
 # (deslop-please: `cargo install deslop-please`).
 deslop:
     deslop-please {{crate}} --all-features
+    deslop-please concorde-eval --all-features
 
 # Includes the public API snapshot (`tests/public_api.rs`).
 test:
-    cargo test -p {{crate}} --all-features
+    cargo test --workspace --all-features
+
+# Retrieval quality and cost on the evaluation datasets (crates/concorde-eval/README.md).
+# `just fetch-datasets` once, then `just eval` (extra arguments go to `concorde-eval`).
+datasets := "target/eval-datasets"
+
+fetch-datasets *args:
+    python3 crates/concorde-eval/scripts/fetch_datasets.py {{datasets}} {{args}}
+
+eval *args:
+    cargo run --release -p concorde-eval -- --json target/eval-report.json {{args}} $(find {{datasets}} -mindepth 1 -maxdepth 1 -type d -not -name '.*' | sort)
 
 # Proofs over every input of the decoders (`#[cfg(kani)] mod proofs`). Needs Kani
 # (`cargo install --locked kani-verifier && cargo kani setup`).

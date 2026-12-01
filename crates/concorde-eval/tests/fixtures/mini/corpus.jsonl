@@ -1,0 +1,10 @@
+{"_id": "en-rust", "title": "Rust ownership", "text": "Rust guarantees memory safety through ownership and borrowing without a garbage collector."}
+{"_id": "en-gc", "title": "Garbage collection", "text": "A garbage collector reclaims memory that a program no longer uses."}
+{"_id": "en-btree", "title": "B-trees", "text": "A B-tree keeps sorted data and allows searches, insertions and deletions in logarithmic time. Databases use B-trees for indexes."}
+{"_id": "en-inverted", "title": "Inverted index", "text": "An inverted index maps each term to the documents that contain it. Search engines rank documents with BM25 over an inverted index."}
+{"_id": "en-bm25", "title": "", "text": "BM25 scores a document by term frequency, inverse document frequency and document length."}
+{"_id": "ja-zenbun", "title": "全文検索", "text": "全文検索は文書の中から検索語を含む文書を探す技術である。転置索引を使うと高速に検索できる。"}
+{"_id": "ja-tenchi", "title": "転置索引", "text": "転置索引は語から文書の一覧への対応表である。検索エンジンの中心となるデータ構造。"}
+{"_id": "ja-sushi", "title": "寿司", "text": "寿司は酢飯と魚介を組み合わせた日本料理である。"}
+{"_id": "ja-rust", "title": "Ｒｕｓｔ言語", "text": "Ｒｕｓｔは所有権によってメモリ安全性を保証するプログラミング言語である。"}
+{"_id": "mixed-db", "title": "データベース", "text": "データベースは B-tree や転置索引などの索引で検索を速くする。"}

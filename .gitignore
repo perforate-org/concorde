@@ -7,3 +7,6 @@ Cargo.lock
 
 # cargo-mutants output
 mutants.out*/
+
+# Python
+__pycache__/
