@@ -58,16 +58,11 @@ impl Analyzer {
         Self { id, version }
     }
 
-    /// The analyzer's number.
-    #[must_use]
-    pub const fn id(self) -> u32 {
-        self.id
-    }
-
-    /// The analyzer's version.
-    #[must_use]
-    pub const fn version(self) -> u32 {
-        self.version
+    /// The analyzer as a field table stores it: number, then version, each little-endian.
+    pub(crate) const fn to_bytes(self) -> [u8; 8] {
+        let [id0, id1, id2, id3] = self.id.to_le_bytes();
+        let [v0, v1, v2, v3] = self.version.to_le_bytes();
+        [id0, id1, id2, id3, v0, v1, v2, v3]
     }
 }
 

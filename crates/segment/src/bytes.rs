@@ -60,6 +60,19 @@ impl<'a> Cursor<'a> {
         self.at >= self.bytes.len()
     }
 
+    /// Ends the read of a section that must hold nothing more.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment::Length`] when bytes are left.
+    pub(crate) const fn finish(&self) -> Result<(), CorruptSegment> {
+        if self.is_done() {
+            Ok(())
+        } else {
+            Err(CorruptSegment::Length)
+        }
+    }
+
     /// The next `len` bytes.
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], CorruptSegment> {
         let truncated = CorruptSegment::Truncated { offset: self.at };

@@ -70,9 +70,7 @@ impl core::fmt::Display for concorde_segment::MergeError
 pub fn concorde_segment::MergeError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct concorde_segment::Analyzer
 impl concorde_segment::Analyzer
-pub const fn concorde_segment::Analyzer::id(self) -> u32
 pub const fn concorde_segment::Analyzer::new(u32, u32) -> Self
-pub const fn concorde_segment::Analyzer::version(self) -> u32
 pub struct concorde_segment::DeletedDocs
 impl concorde_segment::DeletedDocs
 pub fn concorde_segment::DeletedDocs::insert(&mut self, u32)

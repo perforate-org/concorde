@@ -4,6 +4,7 @@
 use crate::bytes::{Cursor, section};
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, Schema};
+use crate::front::FrontCoded;
 use crate::layout::{FieldEntry, KEY_BLOCK, Layout, build_impacts, split_term_key, term_key};
 use crate::postings::ListReader;
 use alloc::borrow::Cow;
@@ -207,11 +208,8 @@ impl<'a> Segment<'a> {
         let lengths = (0..count)
             .map(|_| cursor.varint_u32())
             .collect::<Result<Vec<_>, _>>()?;
-        if cursor.is_done() {
-            Ok(lengths)
-        } else {
-            Err(CorruptSegment::Length)
-        }
+        cursor.finish()?;
+        Ok(lengths)
     }
 
     /// The postings of `term` in `field`, or `None` when the segment does not have the term.
@@ -287,26 +285,10 @@ impl<'a> Segment<'a> {
                 })?;
         let mut cursor = Cursor::new(bytes);
         let count = cursor.len()?;
-        let mut key: Vec<u8> = Vec::new();
+        let mut keys = FrontCoded::new(block.first);
         let (mut postings_at, mut impacts_at) = (block.postings, block.impacts);
-        for index in 0..count {
-            let shared = cursor.len()?;
-            let suffix = cursor.bytes()?;
-            // The first key starts empty, so it shares nothing.
-            if shared > key.len() {
-                return Err(CorruptSegment::Order);
-            }
-            let previous = key.clone();
-            key.truncate(shared);
-            key.extend_from_slice(suffix);
-            let ordered = if index == 0 {
-                key.as_slice() == block.first
-            } else {
-                key > previous
-            };
-            if !ordered {
-                return Err(CorruptSegment::Order);
-            }
+        for _ in 0..count {
+            let key = keys.next_key(&mut cursor)?;
             let df = cursor.varint_u32()?;
             let list_len = cursor.len()?;
             let impacts_len = cursor.len()?;
@@ -314,15 +296,11 @@ impl<'a> Segment<'a> {
             let impacts = section(self.layout.impacts(), impacts_at, impacts_len)?;
             postings_at = postings_at.saturating_add(list_len);
             impacts_at = impacts_at.saturating_add(impacts_len);
-            if visit(&key, RawTerm { df, list, impacts }) == Scan::Stop {
+            if visit(key, RawTerm { df, list, impacts }) == Scan::Stop {
                 return Ok(());
             }
         }
-        if cursor.is_done() {
-            Ok(())
-        } else {
-            Err(CorruptSegment::Length)
-        }
+        cursor.finish()
     }
 
     /// The key of `docid`, or `None` past the last document.
@@ -419,33 +397,13 @@ impl<'a> Segment<'a> {
             .saturating_sub(block.saturating_mul(KEY_BLOCK))
             .min(KEY_BLOCK);
         let mut cursor = Cursor::new(bytes);
-        let mut key: Vec<u8> = Vec::new();
+        let mut keys = FrontCoded::new(entry.first);
         for index in 0..count {
-            let shared = cursor.len()?;
-            let suffix = cursor.bytes()?;
-            if shared > key.len() {
-                return Err(CorruptSegment::Order);
-            }
-            let previous = key.clone();
-            key.truncate(shared);
-            key.extend_from_slice(suffix);
-            let ordered = if index == 0 {
-                key.as_slice() == entry.first
-            } else {
-                key > previous
-            };
-            if !ordered {
-                return Err(CorruptSegment::Order);
-            }
-            if visit(index, &key) == Scan::Stop {
+            if visit(index, keys.next_key(&mut cursor)?) == Scan::Stop {
                 return Ok(());
             }
         }
-        if cursor.is_done() {
-            Ok(())
-        } else {
-            Err(CorruptSegment::Length)
-        }
+        cursor.finish()
     }
 }
 
@@ -497,11 +455,8 @@ fn read_term_index(bytes: &[u8], count: u32) -> Result<Vec<TermBlock<'_>>, Corru
         }
         blocks.push(block);
     }
-    if cursor.is_done() {
-        Ok(blocks)
-    } else {
-        Err(CorruptSegment::Length)
-    }
+    cursor.finish()?;
+    Ok(blocks)
 }
 
 /// Decodes the key index: `count` blocks, first keys strictly increasing.
@@ -520,11 +475,8 @@ fn read_key_index(bytes: &[u8], count: usize) -> Result<Vec<KeyBlock<'_>>, Corru
         }
         blocks.push(block);
     }
-    if cursor.is_done() {
-        Ok(blocks)
-    } else {
-        Err(CorruptSegment::Length)
-    }
+    cursor.finish()?;
+    Ok(blocks)
 }
 
 #[cfg(test)]

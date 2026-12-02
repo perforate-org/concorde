@@ -33,6 +33,7 @@
 use crate::bytes::{Cursor, put_bytes, put_len, put_varint, section};
 use crate::error::{BuildError, CorruptSegment};
 use crate::field::{Analyzer, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
+use crate::front::put_front_coded;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use concorde_index::{LOGICAL_BLOCK_SIZE, Posting, encode_freq_varint, encode_varint};
@@ -69,11 +70,6 @@ pub(crate) fn term_key(field: FieldId, term: &[u8]) -> Vec<u8> {
 pub(crate) fn split_term_key(key: &[u8]) -> Option<(FieldId, &[u8])> {
     let (field, term) = key.split_first_chunk::<TERM_FIELD_BYTES>()?;
     Some((FieldId::new(u16::from_be_bytes(*field)), term))
-}
-
-/// The bytes `a` and `b` start with in common.
-pub(crate) fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// Everything a segment holds, before layout: documents in key order with their lengths, and
@@ -203,8 +199,7 @@ impl Draft {
                 .fold(0u64, |sum, &len| sum.saturating_add(u64::from(len)));
             image.extend_from_slice(&spec.id().get().to_le_bytes());
             image.push(spec.options());
-            image.extend_from_slice(&spec.analyzer().id().to_le_bytes());
-            image.extend_from_slice(&spec.analyzer().version().to_le_bytes());
+            image.extend_from_slice(&spec.analyzer().to_bytes());
             image.extend_from_slice(&u32::try_from(with_field).unwrap_or(u32::MAX).to_le_bytes());
             image.extend_from_slice(&total.to_le_bytes());
             image.extend_from_slice(&stats.get(position).copied().unwrap_or(0).to_le_bytes());
@@ -248,9 +243,7 @@ impl Draft {
             put_len(&mut index, blocks.len());
             let mut previous: &[u8] = &[];
             for key in block {
-                let shared = shared_prefix(previous, key);
-                put_len(&mut blocks, shared);
-                put_bytes(&mut blocks, key.get(shared..).unwrap_or_default());
+                put_front_coded(&mut blocks, previous, key);
                 previous = key;
             }
         }
@@ -302,9 +295,7 @@ impl Dictionary {
             Frequencies::Omitted => encode_varint(&docids)?,
         };
         let impacts = impacts_of(postings, spec, norms);
-        let shared = shared_prefix(&self.previous, key);
-        put_len(&mut self.open, shared);
-        put_bytes(&mut self.open, key.get(shared..).unwrap_or_default());
+        put_front_coded(&mut self.open, &self.previous, key);
         put_len(&mut self.open, postings.len());
         put_len(&mut self.open, list.len());
         put_len(&mut self.open, impacts.len());
@@ -623,13 +614,6 @@ mod tests {
             }
         }
         draft.encode().unwrap()
-    }
-
-    #[test]
-    fn prefixes_are_shared_up_to_the_first_difference() {
-        assert_eq!(shared_prefix(b"abcd", b"abxd"), 2);
-        assert_eq!(shared_prefix(b"ab", b"abc"), 2);
-        assert_eq!(shared_prefix(b"", b"abc"), 0);
     }
 
     #[test]

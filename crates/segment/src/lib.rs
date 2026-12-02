@@ -67,6 +67,7 @@ extern crate alloc;
 mod bytes;
 mod error;
 mod field;
+mod front;
 mod layout;
 mod merge;
 mod postings;
