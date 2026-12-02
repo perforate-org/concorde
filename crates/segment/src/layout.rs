@@ -48,7 +48,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 /// The bytes that start the header and end every image.
 const MAGIC: [u8; 4] = *b"CSEG";
 /// The format this version writes and reads.
-pub(crate) const FORMAT: u16 = 2;
+pub(crate) const FORMAT: u16 = 1;
 /// Bytes of the header before the field table.
 const HEADER_BYTES: usize = 62;
 /// Bytes of one field's entry in the field table.
