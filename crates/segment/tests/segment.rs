@@ -550,10 +550,11 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
     assert_eq!(keys(&Phrase::consecutive(["y", "x"])), [b"b".to_vec()]);
     // A gap of one position between x and z.
     assert_eq!(keys(&Phrase::new([(10, "x"), (12, "z")])), [b"a".to_vec()]);
-    assert!(keys(&Phrase::consecutive(["x", "z"])).is_empty());
-    assert!(keys(&Phrase::consecutive(["x", "absent"])).is_empty());
-    assert!(keys(&Phrase::consecutive::<&str>([])).is_empty());
-    assert!(
+    let nothing: Vec<Vec<u8>> = Vec::new();
+    assert_eq!(keys(&Phrase::consecutive(["x", "z"])), nothing);
+    assert_eq!(keys(&Phrase::consecutive(["x", "absent"])), nothing);
+    assert_eq!(keys(&Phrase::consecutive::<&str>([])), nothing);
+    assert_eq!(
         search_phrase(
             &views,
             TEXT,
@@ -562,9 +563,12 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
             0
         )
         .unwrap()
-        .is_empty()
+        .iter()
+        .map(|found| found.key().to_vec())
+        .collect::<Vec<_>>(),
+        nothing
     );
-    assert!(
+    assert_eq!(
         search_phrase(
             &views,
             FieldId::new(5),
@@ -573,7 +577,10 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
             3
         )
         .unwrap()
-        .is_empty()
+        .iter()
+        .map(|found| found.key().to_vec())
+        .collect::<Vec<_>>(),
+        nothing
     );
     let refused = search_phrase(
         &views,
