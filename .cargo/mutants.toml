@@ -46,6 +46,9 @@ exclude_re = [
     'replace \| with \^ in DeletedDocs::next',
     # A one-byte varint taken by the general loop decodes the same: the check is a shortcut.
     'replace & with \| in Cursor<.a>::varint',
+    # Keys share all they can, so first bytes that differ order them as the whole suffixes do;
+    # the whole comparison orders those the same.
+    'replace match guard next != previous with false in FrontCoded<.a>::next_key',
     # `low_seven` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
     'replace \| with \^ in put_varint',
 ]

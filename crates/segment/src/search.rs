@@ -260,22 +260,41 @@ fn with_keys<S: Source>(
 
 /// The keys of `hits`, in their order, read a segment at a time in docid order.
 fn keys_of<S: Source>(views: &[View<'_, S>], hits: &[Ranked]) -> Result<Vec<Key>, CorruptSegment> {
-    let mut order: Vec<(usize, &Ranked)> = hits.iter().enumerate().collect();
-    order.sort_unstable_by_key(|(_, hit)| (hit.view, hit.docid));
     let mut keys: Vec<Key> = alloc::vec![Key::default(); hits.len()];
-    for segment in order.chunk_by(|(_, a), (_, b)| a.view == b.view) {
-        let view = segment
-            .first()
-            .and_then(|(_, hit)| views.get(hit.view))
-            .ok_or(CorruptSegment::Order)?;
-        let docids: Vec<u32> = segment.iter().map(|(_, hit)| hit.docid).collect();
-        for (&(at, _), key) in segment.iter().zip(view.segment.keys_of(&docids)?) {
-            if let Some(slot) = keys.get_mut(at) {
+    for (at, view) in views.iter().enumerate() {
+        // Docid high and position low: sorting the integers sorts by docid.
+        let mut order = hits
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| hit.view == at)
+            .map(|(position, hit)| {
+                let position = u32::try_from(position).map_err(|_| CorruptSegment::Length)?;
+                Ok(u64::from(hit.docid) << 32 | u64::from(position))
+            })
+            .collect::<Result<Vec<u64>, CorruptSegment>>()?;
+        if order.is_empty() {
+            continue;
+        }
+        order.sort_unstable();
+        let docids: Vec<u32> = order.iter().map(|&packed| high(packed)).collect();
+        for (&packed, key) in order.iter().zip(view.segment.keys_of(&docids)?) {
+            let position = usize::try_from(low(packed)).map_err(|_| CorruptSegment::Length)?;
+            if let Some(slot) = keys.get_mut(position) {
                 *slot = key;
             }
         }
     }
     Ok(keys)
+}
+
+/// The high half of `packed`.
+fn high(packed: u64) -> u32 {
+    u32::try_from(packed >> 32).unwrap_or(u32::MAX)
+}
+
+/// The low half of `packed`.
+fn low(packed: u64) -> u32 {
+    u32::try_from(packed & u64::from(u32::MAX)).unwrap_or(u32::MAX)
 }
 
 /// Appends up to `room` of `tied` (one score, ordered by view and docid) to `found` in key order,
