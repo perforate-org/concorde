@@ -258,7 +258,7 @@ impl<'a, L: Fixed> Cursor<'a, L> {
             .min(self.count);
         let mut slots = out.iter_mut();
         // The frontier, decoded already, goes first.
-        let mut written = if let Some(posting) = self.frontier
+        let written = if let Some(posting) = self.frontier
             && let Some(slot) = slots.next()
         {
             *slot = posting;
