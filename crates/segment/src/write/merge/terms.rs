@@ -96,10 +96,9 @@ fn gather<S: Source>(
         }));
         reader.advance()?;
     }
-    // Each input's docids keep their order; inputs interleave.
-    if tied.len() > 1 {
-        postings.sort_unstable_by_key(|posting| posting.docid());
-    }
+    // Each input's docids keep their order; inputs interleave. A run already in order sorts in
+    // one pass.
+    postings.sort_unstable_by_key(|posting| posting.docid());
     Ok(read)
 }
 

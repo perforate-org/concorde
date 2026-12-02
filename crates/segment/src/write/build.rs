@@ -744,3 +744,40 @@ impl Assembly {
 fn len_u64(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paces_ask_once_every_so_much_work() {
+        let asked = core::cell::Cell::new(0u32);
+        let mut pace = Pace::new(|| {
+            asked.set(asked.get().saturating_add(1));
+            false
+        });
+        for _ in 1..Pace::<fn() -> bool>::QUESTION_EVERY {
+            assert!(pace.spend(1));
+        }
+        assert!(!pace.spend(1));
+        assert!(pace.spend(1));
+        assert!(!pace.spend(Pace::<fn() -> bool>::QUESTION_EVERY));
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn documents_must_come_in_key_order() {
+        let field = FieldId::new(1);
+        let schema = Schema::new([FieldSpec::new(field, Analyzer::new(0, 0))]).unwrap();
+        let mut stage = DocStage::new(schema);
+        let mut spool = crate::write::MemorySpool::default();
+        assert_eq!(stage.add(&mut spool, b"", &[1]), Ok(0));
+        assert_eq!(stage.add(&mut spool, b"b", &[1]), Ok(1));
+        for key in [&b"b"[..], b"a"] {
+            assert_eq!(
+                stage.add(&mut spool, key, &[1]),
+                Err(BuildError::DuplicateKey(key.to_vec()))
+            );
+        }
+    }
+}

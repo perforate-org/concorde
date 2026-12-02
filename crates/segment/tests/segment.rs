@@ -628,6 +628,8 @@ fn run_in_steps<S: Source>(
         if let Progress::Done(len) = progress {
             // Done stays done.
             assert_eq!(job.step(views, storage, || false).unwrap(), progress);
+            let mut again = Merge::from_state(&job.state()).unwrap();
+            assert_eq!(again.step(views, storage, || false).unwrap(), progress);
             return (storage.image(len), taken);
         }
     }
@@ -727,6 +729,16 @@ fn merges_refuse_other_inputs_damaged_states_and_full_storage() {
         job.step(&swapped, &mut storage, || true),
         Err(MergeError::InputsChanged)
     );
+    // As many documents as the input it replaces, but other ones.
+    let other = write(&[doc("d")]);
+    let other = Segment::open(&other).unwrap();
+    assert_eq!(
+        job.step(&[views[0], View::new(&other, &none)], &mut storage, || true),
+        Err(MergeError::InputsChanged)
+    );
+    // An empty key is a key like any other, also as the first.
+    let empty_first = write(&[doc(""), doc("a")]);
+    assert_eq!(Segment::open(&empty_first).unwrap().doc_count(), 2);
     let state = job.state();
     assert!(matches!(
         Merge::from_state(&state[..state.len() - 1]),
