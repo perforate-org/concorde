@@ -333,15 +333,19 @@ mod tests {
         assert_eq!(live.block_end(0), None);
     }
 
-    /// Every live posting, read a block at a time through buffers of `room`.
+    /// Every live posting, read a block at a time through buffers of `room`. Each read consumes
+    /// at least one stored posting, so reads past the list's length are a fault.
     fn by_blocks(live: &mut impl PostingReader, room: usize) -> Vec<Posting> {
         let mut buffer = alloc::vec![Posting::new(0, 0); room];
         let mut found = Vec::new();
-        while live.peek().unwrap().is_some() {
+        for _ in 0..=live.len() {
+            if live.peek().unwrap().is_none() {
+                return found;
+            }
             let read = live.next_block(&mut buffer).unwrap();
             found.extend(buffer.iter().take(read));
         }
-        found
+        panic!("block reads never reached the end");
     }
 
     #[test]
