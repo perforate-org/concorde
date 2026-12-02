@@ -290,7 +290,17 @@ fn drain<R: PostingReader, S: Scorer>(
             break;
         };
         if list.frontier_bound() >= required {
-            list.take_block(|hit| offer(heap, k, floor, hit))?;
+            // The requirement only rises as hits enter, so it is recomputed only then.
+            let mut required = required;
+            list.take_block(|hit| {
+                if hit.score >= required {
+                    admit(heap, k, hit);
+                    required = match threshold(heap, k, floor) {
+                        Threshold::Required(required) => required,
+                        Threshold::Unbeatable => u32::MAX,
+                    };
+                }
+            })?;
             continue;
         }
         let Some(next) = list.next_block() else {
