@@ -10,7 +10,7 @@
 
 mod phrase;
 
-pub use phrase::{Phrase, PhraseError, search_phrase};
+pub use phrase::{Phrase, PhraseError, PhraseQuery, search_phrase};
 
 use crate::blocks::Key;
 use crate::error::CorruptSegment;

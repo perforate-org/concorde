@@ -11,9 +11,9 @@ use concorde_index::Posting;
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, Norms};
 use concorde_segment::{
     Analyzer, BuildError, CorruptSegment, DeletedDocs, Document, FieldId, FieldSpec, Frequencies,
-    LengthNorms, Merge, MergeError, Phrase, PhraseError, PositionLists, Positions, Progress,
-    Schema, Segment, SegmentWriter, Source, Spool, SpoolError, Stream, View, merge, search,
-    search_phrase,
+    LengthNorms, Merge, MergeError, Phrase, PhraseError, PhraseQuery, PositionLists, Positions,
+    Progress, Schema, Segment, SegmentWriter, Source, Spool, SpoolError, Stream, View, merge,
+    search, search_phrase,
 };
 use proptest::prelude::*;
 extern crate alloc;
@@ -540,11 +540,17 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
     let none = DeletedDocs::new();
     let views = [View::new(&segment, &none)];
     let keys = |phrase: &Phrase| -> Vec<Vec<u8>> {
-        search_phrase(&views, TEXT, phrase, Bm25Params::default(), 10)
-            .unwrap()
-            .iter()
-            .map(|found| found.key().to_vec())
-            .collect()
+        search_phrase(
+            &views,
+            TEXT,
+            &phrase.clone().into(),
+            Bm25Params::default(),
+            10,
+        )
+        .unwrap()
+        .iter()
+        .map(|found| found.key().to_vec())
+        .collect()
     };
     assert_eq!(keys(&Phrase::consecutive(["x", "y"])), [b"a".to_vec()]);
     assert_eq!(keys(&Phrase::consecutive(["y", "x"])), [b"b".to_vec()]);
@@ -558,7 +564,7 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
         search_phrase(
             &views,
             TEXT,
-            &Phrase::consecutive(["x"]),
+            &Phrase::consecutive(["x"]).into(),
             Bm25Params::default(),
             0
         )
@@ -572,7 +578,7 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
         search_phrase(
             &views,
             FieldId::new(5),
-            &Phrase::consecutive(["x"]),
+            &Phrase::consecutive(["x"]).into(),
             Bm25Params::default(),
             3
         )
@@ -585,7 +591,7 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
     let refused = search_phrase(
         &views,
         BODY,
-        &Phrase::consecutive(["x"]),
+        &Phrase::consecutive(["x"]).into(),
         Bm25Params::default(),
         3,
     );
@@ -598,7 +604,12 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
         PhraseError::Corrupt(CorruptSegment::Checksum).to_string(),
         "segment checksum mismatch"
     );
+}
+
+#[test]
+fn units_at_one_position_all_match_there() {
     // Units an analyzer places at one position (a word and its parts) all match there.
+    let none = DeletedDocs::new();
     let mut document = Document::new(*b"c");
     document.add_at(TEXT, [(0, "tokyo"), (0, "to"), (1, "kyo"), (2, "tower")]);
     let mut writer = SegmentWriter::new(schema());
@@ -607,9 +618,15 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
     let segment = Segment::open(&image).unwrap();
     let views = [View::new(&segment, &none)];
     let matches = |phrase: &Phrase| {
-        search_phrase(&views, TEXT, phrase, Bm25Params::default(), 1)
-            .unwrap()
-            .len()
+        search_phrase(
+            &views,
+            TEXT,
+            &phrase.clone().into(),
+            Bm25Params::default(),
+            1,
+        )
+        .unwrap()
+        .len()
     };
     assert_eq!(matches(&Phrase::consecutive(["tokyo", "kyo"])), 1);
     assert_eq!(
@@ -620,6 +637,51 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
     assert_eq!(segment.lengths(TEXT).unwrap(), [4]);
     let postings = segment.term(TEXT, b"kyo").unwrap().unwrap();
     assert!(format!("{postings:?}").contains("Stored { span"));
+}
+
+#[test]
+fn phrase_queries_require_every_phrase_and_score_the_other_terms() {
+    let doc = |key: &[u8], text: &[&str]| Doc {
+        key: key.to_vec(),
+        body: vec![],
+        tags: vec![],
+        text: text.iter().map(|unit| (*unit).to_owned()).collect(),
+    };
+    let image = write(&[
+        doc(b"a", &["x", "y", "z"]),
+        doc(b"b", &["x", "y", "w"]),
+        doc(b"c", &["w", "z"]),
+    ]);
+    let segment = Segment::open(&image).unwrap();
+    let none = DeletedDocs::new();
+    let views = [View::new(&segment, &none)];
+    let ranked = |query: &PhraseQuery| -> Vec<(Vec<u8>, u32)> {
+        search_phrase(&views, TEXT, query, Bm25Params::default(), 10)
+            .unwrap()
+            .iter()
+            .map(|found| (found.key().to_vec(), found.score()))
+            .collect()
+    };
+    let xy = || Phrase::consecutive(["x", "y"]);
+    let alone = ranked(&xy().into());
+    let with_w = ranked(&PhraseQuery::new([xy()], ["w", "absent"]));
+    // `w` does not admit `c`, which lacks the phrase, but lifts `b` above `a`.
+    let keys: Vec<&[u8]> = with_w.iter().map(|(key, _)| key.as_slice()).collect();
+    assert_eq!(keys, [&b"b"[..], b"a"]);
+    assert_eq!(with_w[1].1, alone[0].1);
+    assert!(with_w[0].1 > alone[1].1);
+    // Two phrases: both must hold.
+    let both = ranked(&PhraseQuery::new(
+        [xy(), Phrase::consecutive(["y", "z"])],
+        ["w"],
+    ));
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].0, b"a");
+    let no_phrase: [Phrase; 0] = [];
+    let without = PhraseQuery::new(no_phrase, ["x"]);
+    assert!(without.is_empty());
+    assert!(!PhraseQuery::new([xy()], ["x"]).is_empty());
+    assert_eq!(ranked(&without), []);
 }
 
 #[test]
@@ -1040,6 +1102,8 @@ proptest! {
             1..4,
         ),
         phrase in proptest::collection::vec(0usize..4, 1..4),
+        second in proptest::collection::vec(0usize..4, 0..3),
+        extra in proptest::collection::vec(0usize..6, 0..3),
         k in 1usize..12,
     ) {
         let segments: Vec<(Vec<Doc>, BTreeSet<Vec<u8>>)> = segments
@@ -1070,21 +1134,23 @@ proptest! {
             .map(|(s, (_, gone))| gone.iter().map(|key| s.docid(key).unwrap().unwrap()).collect())
             .collect();
         let views: Vec<View<'_, &Vec<u8>>> = opened.iter().zip(&deletions).map(|(s, d)| View::new(s, d)).collect();
-        let words: Vec<String> = phrase.iter().map(|w| format!("p{w}")).collect();
-        let found = search_phrase(
-            &views,
-            TEXT,
-            &Phrase::consecutive(&words),
-            Bm25Params::default(),
-            k,
-        )
-        .unwrap();
+        // Every phrase is required (an empty second one asks for nothing); the extra terms,
+        // some outside the text's vocabulary, only add to the score.
+        let p = |words: &[usize]| -> Vec<String> { words.iter().map(|w| format!("p{w}")).collect() };
+        let (words, second, extra) = (p(&phrase), p(&second), p(&extra));
+        let query = PhraseQuery::new(
+            [Phrase::consecutive(&words), Phrase::consecutive(&second)],
+            &extra,
+        );
+        let found = search_phrase(&views, TEXT, &query, Bm25Params::default(), k).unwrap();
         let got: Vec<(u32, Vec<u8>)> = found.iter().map(|f| (f.score(), f.key().to_vec())).collect();
-        let distinct: BTreeSet<&str> = words.iter().map(String::as_str).collect();
+        let distinct: BTreeSet<&str> = words.iter().chain(&second).chain(&extra).map(String::as_str).collect();
         let distinct: Vec<&str> = distinct.into_iter().collect();
         prop_assert_eq!(
             got,
-            oracle_where(&segments, TEXT, &distinct, k, |doc| doc.holds(&words))
+            oracle_where(&segments, TEXT, &distinct, k, |doc| {
+                doc.holds(&words) && (second.is_empty() || doc.holds(&second))
+            })
         );
     }
 
@@ -1170,7 +1236,7 @@ fn exercise(image: &[u8]) {
     let _phrase = search_phrase(
         &views,
         TEXT,
-        &Phrase::consecutive(["p1", "p2"]),
+        &PhraseQuery::new([Phrase::consecutive(["p1", "p2"])], ["p3"]),
         Bm25Params::default(),
         5,
     );

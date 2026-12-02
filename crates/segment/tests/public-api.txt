@@ -184,6 +184,14 @@ impl concorde_segment::Phrase
 pub fn concorde_segment::Phrase::consecutive<T: core::convert::AsRef<[u8]>>(impl core::iter::traits::collect::IntoIterator<Item = T>) -> Self
 pub const fn concorde_segment::Phrase::is_empty(&self) -> bool
 pub fn concorde_segment::Phrase::new<T: core::convert::AsRef<[u8]>>(impl core::iter::traits::collect::IntoIterator<Item = (u32, T)>) -> Self
+impl core::convert::From<concorde_segment::Phrase> for concorde_segment::PhraseQuery
+pub fn concorde_segment::PhraseQuery::from(concorde_segment::Phrase) -> Self
+pub struct concorde_segment::PhraseQuery
+impl concorde_segment::PhraseQuery
+pub const fn concorde_segment::PhraseQuery::is_empty(&self) -> bool
+pub fn concorde_segment::PhraseQuery::new<T: core::convert::AsRef<[u8]>>(impl core::iter::traits::collect::IntoIterator<Item = concorde_segment::Phrase>, impl core::iter::traits::collect::IntoIterator<Item = T>) -> Self
+impl core::convert::From<concorde_segment::Phrase> for concorde_segment::PhraseQuery
+pub fn concorde_segment::PhraseQuery::from(concorde_segment::Phrase) -> Self
 pub struct concorde_segment::PositionLists<'a>
 impl<'a> concorde_segment::PositionLists<'a>
 pub fn concorde_segment::PositionLists<'a>::get(&self, u32, &mut alloc::vec::Vec<u32>) -> core::result::Result<(), concorde_segment::CorruptSegment>
@@ -265,4 +273,4 @@ pub fn concorde_segment::Spool::read(&self, concorde_segment::Stream, u64, usize
 pub fn concorde_segment::Spool::write(&mut self, concorde_segment::Stream, u64, &[u8]) -> core::result::Result<(), concorde_segment::SpoolError>
 pub fn concorde_segment::merge<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_segment::MergeError>
 pub fn concorde_segment::search<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &[&[u8]], concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::CorruptSegment>
-pub fn concorde_segment::search_phrase<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &concorde_segment::Phrase, concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::PhraseError>
+pub fn concorde_segment::search_phrase<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &concorde_segment::PhraseQuery, concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::PhraseError>

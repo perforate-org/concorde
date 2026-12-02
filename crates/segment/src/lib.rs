@@ -13,7 +13,8 @@
 //!   field that keeps them), a docid's key and a key's docid.
 //! - [`search()`] ranks the live documents of several segments together with BM25 from
 //!   `concorde-rank`, summing statistics over the segments, deleted documents included;
-//!   [`search_phrase()`] ranks those holding a [`Phrase`].
+//!   [`search_phrase()`] ranks those holding every [`Phrase`] of a [`PhraseQuery`], whose other
+//!   terms add to the score without filtering.
 //! - [`merge()`] writes the live documents of several segments as one, byte for byte the image the
 //!   writer gives for them. [`Merge`] does it a step at a time into a [`Spool`], and saves where
 //!   it stands between steps so a restart takes it up again.
@@ -86,7 +87,7 @@ pub use field::{
 };
 pub use postings::{DeletedDocs, Deletions, ListReader, PositionLists};
 pub use read::{FieldStats, Segment, TermPostings};
-pub use search::{Found, Phrase, PhraseError, View, search, search_phrase};
+pub use search::{Found, Phrase, PhraseError, PhraseQuery, View, search, search_phrase};
 pub use source::{Source, Spool, Stream};
 pub use write::merge::{Merge, Progress, merge};
 
