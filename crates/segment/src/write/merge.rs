@@ -17,7 +17,6 @@
 //! same as [`SegmentWriter`](crate::SegmentWriter) writes for the surviving documents.
 
 use crate::blocks::TermLists;
-use crate::build::{Assembly, DocStage, Pace, TermStage};
 use crate::bytes::{Cursor, compare, put_len, put_varint, varint_len};
 use crate::error::{CorruptSegment, MergeError};
 use crate::field::{FieldId, FieldSpec};
@@ -25,7 +24,9 @@ use crate::layout::KEY_BLOCK;
 use crate::read::Segment;
 use crate::search::View;
 use crate::source::Source;
-use crate::spool::{MemorySpool, Spool};
+use crate::source::Spool;
+use crate::write::MemorySpool;
+use crate::write::build::{Assembly, DocStage, Pace, TermStage};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;

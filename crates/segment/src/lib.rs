@@ -63,31 +63,28 @@
 
 extern crate alloc;
 
-// Layers, each using only those before it: `field`; then `spool`; then `bytes`, `error` and `key`;
-// then `front` and `source`; then `layout` and `postings`; then `build`; then `read` and `write`;
-// then `search`; then `merge`.
+// Layers, each using only those before it: `field`; then `bytes`, `error` and `key`; then `front`
+// and `source`; then `layout` and `postings`; then `write::build`; then `read`; then `search`; then
+// `write` and `write::merge`.
 mod blocks;
-mod build;
 mod bytes;
 mod error;
 mod field;
 mod key;
 mod layout;
-mod merge;
 mod postings;
 mod read;
 mod search;
 mod source;
-mod spool;
 mod write;
 
-pub use error::{BuildError, CorruptSegment, MergeError};
+pub use error::{BuildError, CorruptSegment, MergeError, SpoolError};
 pub use field::{Analyzer, DuplicateField, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
 pub use key::Key;
-pub use merge::{Merge, Progress, merge};
 pub use postings::{DeletedDocs, Deletions, ListReader};
 pub use read::{FieldStats, Segment, TermPostings};
 pub use search::{Found, View, search};
-pub use source::Source;
-pub use spool::{Spool, SpoolError, Stream};
+pub use source::{Source, Spool, Stream};
+pub use write::merge::{Merge, Progress, merge};
+
 pub use write::{Document, SegmentWriter};

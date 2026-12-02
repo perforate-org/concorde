@@ -5,10 +5,30 @@
 //! that meets it instead of returning wrong postings.
 
 use crate::field::FieldId;
-use crate::spool::SpoolError;
 use concorde_index::{CorruptPostings, EncodeError};
 use concorde_rank::CorruptImpacts;
 use core::fmt;
+
+/// Storage refused a write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpoolError;
+
+impl SpoolError {
+    /// A refused write.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl fmt::Display for SpoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("spool storage refused a write")
+    }
+}
+
+impl core::error::Error for SpoolError {}
 
 /// Why bytes are not a segment image this version can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

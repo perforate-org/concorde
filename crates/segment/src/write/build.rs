@@ -12,13 +12,14 @@
 
 use crate::blocks::{TermBlockWriter, put_key_block};
 use crate::bytes::{Cursor, put_bytes, put_len, put_varint};
+use crate::error::SpoolError;
 use crate::error::{BuildError, CorruptSegment};
 use crate::field::{Analyzer, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
 use crate::layout::{
     CHECKSUM_CHUNK, FieldTotals, Header, KEY_BLOCK, Sections, TERM_BLOCK_BYTES, chain, seal,
     split_term_key, stored_impacts, trailer,
 };
-use crate::spool::{Spool, SpoolError, Stream};
+use crate::source::{Spool, Stream};
 use alloc::vec::Vec;
 use concorde_index::{Posting, encode_freq_varint, encode_varint};
 use concorde_rank::FieldNorm;

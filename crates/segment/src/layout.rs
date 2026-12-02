@@ -1,4 +1,4 @@
-//! The segment image: one definition of its bytes, written by the stages of [`crate::build`] and
+//! The segment image: one definition of its bytes, written by the stages of [`crate::write::build`] and
 //! read by [`Layout::parse`].
 //!
 //! ```text
@@ -15,7 +15,7 @@
 //!
 //! Sections come in the order a writer produces them, the header after them: a merge streams
 //! the two large sections, the keys and then the postings, straight to their place in the image,
-//! and only the smaller ones pass through scratch ([`crate::spool`]). The checksum chains
+//! and only the smaller ones pass through scratch ([`Spool`](crate::Spool)). The checksum chains
 //! `xxh3-64` over the image in [`CHECKSUM_CHUNK`] chunks, each chunk's digest seeding the next
 //! ([`chain`]), so a writer that stops between chunks keeps one `u64` of it.
 //!

@@ -1,6 +1,7 @@
-//! Where an image's bytes come from, and the spans of it a reader asks for.
+//! Where an image's bytes come from, the spans of it a reader asks for, and where a writer puts
+//! them ([`Spool`]).
 
-use crate::error::CorruptSegment;
+use crate::error::{CorruptSegment, SpoolError};
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
@@ -50,6 +51,48 @@ impl<S: Source + ?Sized> Source for &S {
     fn read(&self, offset: usize, len: usize) -> Cow<'_, [u8]> {
         (**self).read(offset, len)
     }
+}
+
+/// One byte stream of a [`Spool`].
+///
+/// [`Stream::IMAGE`] is the segment image being written; the others are scratch the writer
+/// copies into the image before it finishes. A stream number is never reused for another
+/// purpose within one merge, so storage may key streams by number alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Stream(u32);
+
+impl Stream {
+    /// The segment image.
+    pub const IMAGE: Self = Self(0);
+
+    /// The stream's number.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) const fn new(number: u32) -> Self {
+        Self(number)
+    }
+}
+
+/// Byte streams that a [`Merge`](crate::Merge) writes, each growing at its end.
+///
+/// The merge writes every stream in order, a step's bytes after the previous step's, and reads
+/// back only bytes it wrote. A step that was cut short (a crash between two writes) is replayed
+/// from the last saved state, so a write may land on bytes an earlier attempt already wrote; the
+/// bytes are the same, and storage simply overwrites them.
+pub trait Spool {
+    /// Writes `bytes` at `offset` of `stream`. `offset` never exceeds what the stream holds.
+    ///
+    /// # Errors
+    ///
+    /// [`SpoolError`] when storage cannot hold them; the merge stops with
+    /// [`BuildError::Spool`](crate::BuildError::Spool).
+    fn write(&mut self, stream: Stream, offset: u64, bytes: &[u8]) -> Result<(), SpoolError>;
+
+    /// The `len` bytes at `offset` of `stream`, all of them written before.
+    fn read(&self, stream: Stream, offset: u64, len: usize) -> Cow<'_, [u8]>;
 }
 
 /// A range of an image: where it starts and how long it is.
