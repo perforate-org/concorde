@@ -1,4 +1,4 @@
-//! One block of document keys, front-coded in restart groups ([`crate::groups`]) whose records
+//! One block of document keys, front-coded in restart groups ([`super::groups`]) whose records
 //! hold only the entry offset.
 //!
 //! ```text
@@ -6,10 +6,10 @@
 //! entry   bytes shared with the previous key of the group (varint) | the rest (bytes)
 //! ```
 
+use super::front::{FrontCoded, put_front_coded};
+use super::groups::{Groups, OFFSET_BYTES, locate, put_offset, starts_group};
 use crate::bytes::Cursor;
 use crate::error::{BuildError, CorruptSegment};
-use crate::front::{FrontCoded, put_front_coded};
-use crate::groups::{Groups, OFFSET_BYTES, locate, put_offset, starts_group};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -229,7 +229,7 @@ impl Walk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::groups::GROUP;
+    use crate::blocks::groups::GROUP;
 
     fn keys(count: usize) -> Vec<Vec<u8>> {
         (0..count)

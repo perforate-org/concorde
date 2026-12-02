@@ -64,19 +64,16 @@ extern crate alloc;
 
 // Layers, each using only those before it: `field`; then `bytes` and `error`; then `front` and
 // `source`; then `layout` and `postings`; then `read` and `write`; then `search`; then `merge`.
+mod blocks;
 mod bytes;
 mod error;
 mod field;
-mod front;
-mod groups;
-mod key_block;
 mod layout;
 mod merge;
 mod postings;
 mod read;
 mod search;
 mod source;
-mod term_block;
 mod write;
 
 pub use error::{BuildError, CorruptSegment, MergeError};

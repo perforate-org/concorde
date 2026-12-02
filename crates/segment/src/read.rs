@@ -1,14 +1,14 @@
 //! Reading a segment image: its fields and statistics, a term's postings, and the documents'
 //! keys.
 
+use crate::blocks::KeyGroups;
+use crate::blocks::{ListBase, TermGroups, TermLists};
 use crate::bytes::Cursor;
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, Schema};
-use crate::key_block::KeyGroups;
 use crate::layout::{FieldEntry, KEY_BLOCK, Layout, build_impacts, split_term_key, term_key};
 use crate::postings::ListReader;
 use crate::source::{Source, Span, read_span};
-use crate::term_block::{ListBase, TermGroups, TermLists};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;

@@ -1,0 +1,11 @@
+//! The image's front-coded blocks: the term dictionary's and the document keys'. Both front-code
+//! their entries ([`front`]) in restart groups ([`groups`]) behind a table of group starts, so a
+//! lookup decodes one group instead of the block from its start.
+
+mod front;
+mod groups;
+mod key_block;
+mod term_block;
+
+pub(crate) use key_block::{KeyGroups, put_key_block};
+pub(crate) use term_block::{ListBase, TermBlockWriter, TermGroups, TermLists};

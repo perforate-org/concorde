@@ -4,9 +4,9 @@
 //! (`u32`); the block's own format may add fields after it. A lookup binary-searches the groups'
 //! first keys and decodes one group instead of the block from its start.
 
+use super::front::FrontCoded;
 use crate::bytes::Cursor;
 use crate::error::{BuildError, CorruptSegment};
-use crate::front::FrontCoded;
 use alloc::vec::Vec;
 use core::ops::Range;
 
