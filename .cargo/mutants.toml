@@ -1,5 +1,10 @@
 # cargo-mutants configuration.
 
+# `cargo test`, not nextest: the doctests in each crate's documentation run too.
+test_tool = "cargo"
+# Optimized test builds (`[profile.mutants]` in Cargo.toml): the suite runs in a second, not ten.
+profile = "mutants"
+
 # Mutants that cannot change behaviour, only performance. Each entry says why.
 exclude_re = [
     # Kani harnesses: compiled only under `cargo kani`, which checks them.
@@ -14,4 +19,9 @@ exclude_re = [
     "replace < with <= in Impacts<'a>::get",
     # A posting in the last entry's block matches the arm before; an insert there only widens.
     'replace > with >= in ImpactsBuf::record',
+    # `low` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
+    'replace \| with \^ in write_leb128',
+    # A landing at the cursor's own offset is the posting after the frontier, and `advance` only
+    # jumps past a frontier below the target: dropping it there is what stepping over it does.
+    "replace > with >= in Cursor<'a, L>::jump",
 ]
