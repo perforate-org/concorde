@@ -208,7 +208,8 @@ fn average_len(stats: CollectionStats) -> u128 {
 /// `k1 · (1 − b + b · dl / avgdl)` for documents of `norm`, fixed point, saturating.
 ///
 /// With `k1` and `b` in thousandths and `avgdl` fixed point, this is
-/// `k1 · ((1000 − b) · avgdl + b · dl · SCALE) · SCALE / (1000² · avgdl)`.
+/// `k1 · ((1000 − b) · avgdl + b · dl · SCALE) · SCALE / (1000² · avgdl)`, in 128 bits:
+/// [`Line`] computes the table in 64 and falls back here only where that overflows.
 fn length_factor(params: Bm25Params, avg_len: u128, norm: FieldNorm) -> u32 {
     let b = u128::from(params.b.0);
     let kept = u128::from(THOUSAND)
@@ -223,14 +224,7 @@ fn length_factor(params: Bm25Params, avg_len: u128, norm: FieldNorm) -> u32 {
     let denominator = u128::from(THOUSAND)
         .saturating_mul(u128::from(THOUSAND))
         .saturating_mul(avg_len);
-    // A 128-bit division is a long software routine in wasm; the operands mostly fit 64 bits.
-    let factor = match (u64::try_from(numerator), u64::try_from(denominator)) {
-        (Ok(numerator), Ok(denominator)) => {
-            numerator.checked_div(denominator).map_or(0, u128::from)
-        }
-        _ => numerator.checked_div(denominator).unwrap_or(0),
-    };
-    u32::try_from(factor).unwrap_or(u32::MAX)
+    u32::try_from(numerator.checked_div(denominator).unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
 /// [`length_factor`] as `(A + B · dl) / D` with both terms divided by `D` once, so that each
@@ -374,6 +368,18 @@ mod tests {
             line.at(norm.len())
                 .is_some_and(|fast| fast != length_factor(params, avg_len, norm))
         })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_line_matches_on_any_statistics(
+            k1 in 0..5000u32,
+            b in 0..=1000u32,
+            avg_len in 1..(1u128 << 40),
+        ) {
+            let params = Bm25Params::new(K1(k1), B(b));
+            proptest::prop_assert_eq!(line_mismatch(params, avg_len), None);
+        }
     }
 
     #[test]

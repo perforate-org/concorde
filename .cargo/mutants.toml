@@ -28,8 +28,15 @@ exclude_re = [
     "replace > with >= in Cursor<'a, L>::jump",
     # A walk reused past its group or reopened before its key decodes the same keys: group
     # starts are whole keys. The checks only choose the shorter decoding.
-    "replace == with != in KeyGroups<'a>::walk_in",
-    "replace <= with > in KeyGroups<'a>::positions",
+    "replace match guard .* with false in KeyGroups<'a>::(keys_at|positions)",
+    "replace <= with > in KeyGroups<'a>::keys_at",
+    # Past a group, walking into the next decodes the same keys as jumping to the one found by
+    # search: the check after it only chooses the shorter way.
+    "replace < with > in Groups<'a, SIZE>::past",
+    # A whole part of exactly `u32::MAX` saturates the same whether or not the rest is added.
+    'replace > with >= in Line::at',
+    # Short keys are held inline and long ones on the heap; both hold the same bytes.
+    'delete match arm \(Some\(prefix\), Ok\(len\)\) in Key::copied',
     # A block whose rest the live run covers, compacted posting by posting, keeps the same
     # postings: the check only copies them in one move.
     "replace LiveReader<'d, R>::run_covers -> bool with false",

@@ -51,8 +51,9 @@ const HEADER_BYTES: usize = 64;
 const FIELD_BYTES: usize = 35;
 /// Bytes of the footer: checksum and magic.
 const FOOTER_BYTES: usize = 12;
-/// The size a term block is closed at.
-pub(crate) const TERM_BLOCK_BYTES: usize = 4096;
+/// The size a term block is closed at. A term lookup reads its whole block from the source, so
+/// blocks are small; the term index, held in memory, has one entry per block.
+pub(crate) const TERM_BLOCK_BYTES: usize = 1024;
 /// Bytes the checksum reads at a time (64 KiB).
 const CHECKSUM_CHUNK: usize = 0x1_0000;
 /// Document keys per key block.
@@ -620,11 +621,16 @@ mod tests {
 
     #[test]
     fn term_blocks_close_near_their_size() {
-        // 400 terms of about 40 bytes each fill several blocks of 4 KiB, not one per term.
+        // 400 terms of about 40 bytes each fill several blocks, about one per block size of
+        // entries, not one per term.
         let image = draft(400, 1);
         let layout = Layout::parse(&image).unwrap();
-        let blocks = layout.term_block_count();
-        assert!(blocks > 1 && blocks < 10, "{blocks} blocks");
+        let blocks = usize::try_from(layout.term_block_count()).unwrap();
+        let full = layout.term_blocks().len() / TERM_BLOCK_BYTES;
+        assert!(
+            blocks > 1 && blocks <= full + 1,
+            "{blocks} blocks, {full} full"
+        );
         // Front coding: each 32-digit term repeats most of the previous one, except that every
         // 16th is written whole after its group start.
         assert!(

@@ -137,6 +137,13 @@ impl<'a> Cursor<'a> {
     /// A LEB128 varint of at most ten bytes that fits a `u64`.
     pub(crate) fn varint(&mut self) -> Result<u64, CorruptSegment> {
         let start = self.at;
+        // Lengths and counts mostly fit one byte.
+        if let Some(&byte) = self.bytes.get(start)
+            && byte & CONTINUES == 0
+        {
+            self.at = start.saturating_add(1);
+            return Ok(u64::from(byte));
+        }
         let bad = CorruptSegment::Varint { offset: start };
         let mut value = 0u64;
         for index in 0..MAX_VARINT {
@@ -178,6 +185,22 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn compare_orders_as_slices_do(
+            prefix in proptest::collection::vec(any::<u8>(), 0..20),
+            left in proptest::collection::vec(any::<u8>(), 0..20),
+            right in proptest::collection::vec(any::<u8>(), 0..20),
+        ) {
+            // A shared prefix makes the first difference land anywhere in a word.
+            let left = [prefix.as_slice(), &left].concat();
+            let right = [prefix.as_slice(), &right].concat();
+            prop_assert_eq!(compare(&left, &right), left.cmp(&right));
+            prop_assert_eq!(compare(&left, &left), Ordering::Equal);
+        }
+    }
 
     #[test]
     fn varints_round_trip_and_reject_overflow() {
@@ -239,6 +262,17 @@ mod proofs {
         let mut cursor = Cursor::new(&bytes);
         let _decoded = cursor.varint();
         assert!(cursor.offset() <= MAX_VARINT);
+    }
+
+    /// Byte strings of up to seventeen bytes (two words and a tail) compare as slices do.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn compare_orders_as_slices_do() {
+        let (left, right): ([u8; 17], [u8; 17]) = (kani::any(), kani::any());
+        let (left_len, right_len): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(left_len <= 17 && right_len <= 17);
+        let (left, right) = (&left[..left_len], &right[..right_len]);
+        assert_eq!(compare(left, right), left.cmp(right));
     }
 
     /// Every `u64` round-trips.
