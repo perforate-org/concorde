@@ -162,15 +162,18 @@ pub fn search<S: Source>(
         let (Some(view), Some(postings)) = (views.get(at), found_terms.get(at)) else {
             continue;
         };
+        // Best first, so ties come in docid order: the merge keeps `ranked` in its final order.
         let hits = query.rank(view, postings, k, floor)?;
-        ranked.extend(hits.into_iter().map(|hit| Ranked {
-            score: hit.score(),
-            view: at,
-            docid: hit.docid(),
-        }));
+        ranked = merged(
+            ranked,
+            hits.into_iter().map(|hit| Ranked {
+                score: hit.score(),
+                view: at,
+                docid: hit.docid(),
+            }),
+        );
         floor = trim(&mut ranked, k);
     }
-    ranked.sort_unstable_by_key(|hit| (Reverse(hit.score), hit.view, hit.docid));
     with_keys(views, &ranked, k)
 }
 
@@ -182,15 +185,42 @@ struct Ranked {
     docid: u32,
 }
 
-/// Drops the hits of `ranked` below its `k`-th best score and returns that score, or 0 while it
-/// holds fewer: the score a later segment's hits must reach. Leaves `ranked` in no order.
+impl Ranked {
+    /// The final order: score descending, then view and docid.
+    const fn order(&self) -> (Reverse<u32>, usize, u32) {
+        (Reverse(self.score), self.view, self.docid)
+    }
+}
+
+/// `ranked` and `hits`, both in [`Ranked::order`], merged in that order.
+fn merged(ranked: Vec<Ranked>, hits: impl ExactSizeIterator<Item = Ranked>) -> Vec<Ranked> {
+    let mut out = Vec::with_capacity(ranked.len().saturating_add(hits.len()));
+    let mut left = ranked.into_iter().peekable();
+    let mut right = hits.peekable();
+    while let (Some(first), Some(second)) = (left.peek(), right.peek()) {
+        let next = if first.order() <= second.order() {
+            left.next()
+        } else {
+            right.next()
+        };
+        out.extend(next);
+    }
+    out.extend(left);
+    out.extend(right);
+    out
+}
+
+/// Drops the hits of `ranked` (in [`Ranked::order`]) below its `k`-th best score and returns
+/// that score, or 0 while it holds fewer: the score a later segment's hits must reach.
 fn trim(ranked: &mut Vec<Ranked>, k: usize) -> u32 {
-    let Some(at) = k.checked_sub(1).filter(|&at| at < ranked.len()) else {
+    let Some(kth) = k
+        .checked_sub(1)
+        .and_then(|at| ranked.get(at))
+        .map(|hit| hit.score)
+    else {
         return 0;
     };
-    let (_, kth, _) = ranked.select_nth_unstable_by_key(at, |hit| Reverse(hit.score));
-    let kth = kth.score;
-    ranked.retain(|hit| hit.score >= kth);
+    ranked.truncate(ranked.partition_point(|hit| hit.score >= kth));
     kth
 }
 

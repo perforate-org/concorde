@@ -3,7 +3,7 @@
 
 use crate::blocks::KeyGroups;
 use crate::blocks::{ListBase, TermGroups, TermLists};
-use crate::bytes::Cursor;
+use crate::bytes::{Cursor, compare};
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, Schema};
 use crate::key::Key;
@@ -355,7 +355,7 @@ impl<S: Source> Segment<S> {
         }
         let block = self
             .key_index
-            .partition_point(|block| block.first.as_slice() <= key);
+            .partition_point(|block| compare(&block.first, key).is_le());
         let Some(at) = block.checked_sub(1) else {
             return Ok(None);
         };
@@ -414,8 +414,8 @@ impl<S: Source> Segment<S> {
         let Some(first) = self.key_index.first() else {
             return Ok(docids);
         };
-        let start = keys.partition_point(|key| key.as_ref() < first.first.as_slice());
-        let end = keys.partition_point(|key| key.as_ref() <= self.last_key.as_bytes());
+        let start = keys.partition_point(|key| compare(key.as_ref(), &first.first).is_lt());
+        let end = keys.partition_point(|key| compare(key.as_ref(), &self.last_key).is_le());
         let (Some(mut rest), Some(mut slots)) = (keys.get(start..end), docids.get_mut(start..end))
         else {
             return Ok(docids);
@@ -428,7 +428,7 @@ impl<S: Source> Segment<S> {
                 .key_index
                 .get(block.saturating_add(1))
                 .map_or(rest.len(), |next| {
-                    rest.partition_point(|key| key.as_ref() < next.first.as_slice())
+                    rest.partition_point(|key| compare(key.as_ref(), &next.first).is_lt())
                 });
             let ((chunk, after), (chunk_slots, after_slots)) = (
                 rest.split_at_checked(run.max(1)).unwrap_or((rest, &[])),
@@ -449,7 +449,7 @@ impl<S: Source> Segment<S> {
             .key_index
             .get(from..)
             .unwrap_or_default()
-            .partition_point(|block| block.first.as_slice() <= key);
+            .partition_point(|block| compare(&block.first, key).is_le());
         from.saturating_add(after.saturating_sub(1))
     }
 

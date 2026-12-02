@@ -7,12 +7,16 @@
 //! ```
 
 use super::front::{FrontCoded, put_front_coded};
-use super::groups::{Groups, OFFSET_BYTES, locate, put_offset, starts_group};
-use crate::bytes::Cursor;
+use super::groups::{Groups, OFFSET_BYTES, Past, locate, put_offset, starts_group};
+use crate::bytes::{Cursor, compare};
 use crate::error::{BuildError, CorruptSegment};
 use crate::key::Key;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+
+/// Keys per restart group: the most a lookup decodes. Key lookups by docid jump to scattered
+/// entries, so groups are small; a whole key every eight costs about a byte per key.
+pub(crate) const KEY_GROUP: usize = 8;
 
 /// Appends `keys` (strictly increasing, at most one block) as one key block.
 ///
@@ -24,7 +28,7 @@ pub(crate) fn put_key_block(out: &mut Vec<u8>, keys: &[Vec<u8>]) -> Result<(), B
     let mut table = Vec::new();
     let mut previous: &[u8] = &[];
     for (index, key) in keys.iter().enumerate() {
-        if starts_group(index) {
+        if starts_group::<KEY_GROUP>(index) {
             put_offset(&mut table, entries.len())?;
             previous = &[];
         }
@@ -39,7 +43,7 @@ pub(crate) fn put_key_block(out: &mut Vec<u8>, keys: &[Vec<u8>]) -> Result<(), B
 /// A key block as read.
 #[derive(Debug)]
 pub(crate) struct KeyGroups<'a> {
-    groups: Groups<'a>,
+    groups: Groups<'a, KEY_GROUP>,
 }
 
 impl<'a> KeyGroups<'a> {
@@ -67,7 +71,7 @@ impl<'a> KeyGroups<'a> {
         if index >= self.groups.count() {
             return Ok(None);
         }
-        let (group, within) = locate(index);
+        let (group, within) = locate::<KEY_GROUP>(index);
         let (mut cursor, mut keys, _) = self.groups.open(group)?;
         let mut key = keys.next_key(&mut cursor)?;
         for _ in 0..within {
@@ -85,7 +89,7 @@ impl<'a> KeyGroups<'a> {
         let group = self.groups.search(key)?;
         let (mut cursor, mut keys, _) = self.groups.open(group)?;
         for index in self.groups.range(group) {
-            match keys.next_key(&mut cursor)?.cmp(key) {
+            match compare(keys.next_key(&mut cursor)?, key) {
                 Ordering::Less => {}
                 Ordering::Equal => return Ok(Some(index)),
                 Ordering::Greater => return Ok(None),
@@ -110,7 +114,7 @@ impl<'a> KeyGroups<'a> {
             if index >= self.groups.count() {
                 continue;
             }
-            let (group, within) = locate(index);
+            let (group, within) = locate::<KEY_GROUP>(index);
             // Decoding on from the walk costs no more than from the group's start: groups' entries
             // follow one another, and a group's first key is whole.
             let walk = match walk.take() {
@@ -144,7 +148,12 @@ impl<'a> KeyGroups<'a> {
             let key = key.as_ref();
             // Ascending keys go on from the walk; one before it starts again.
             let walk = match walk.take() {
-                Some(open) if open.keys.current().is_none_or(|current| current <= key) => {
+                Some(open)
+                    if open
+                        .keys
+                        .current()
+                        .is_none_or(|current| compare(current, key).is_le()) =>
+                {
                     walk.insert(open)
                 }
                 _ => self.open(&mut walk, self.groups.search(key)?)?,
@@ -165,14 +174,10 @@ impl<'a> KeyGroups<'a> {
                 Seek::Absent => return Ok(None),
                 Seek::Past => {}
             }
-            let group = self.groups.search(key)?;
-            if group == walk.group {
-                return Ok(None);
-            }
-            if group == walk.group.saturating_add(1) {
-                walk.group = group;
-            } else {
-                *walk = self.walk_at(group)?;
+            match self.groups.past(walk.group, key)? {
+                Past::Gap => return Ok(None),
+                Past::Next => walk.group = walk.group.saturating_add(1),
+                Past::Jump(group) => *walk = self.walk_at(group)?,
             }
         }
     }
@@ -236,8 +241,9 @@ impl Walk<'_> {
     /// Decodes on to the first key at least `key`, stopping before block index `end`.
     fn seek(&mut self, key: &[u8], end: usize) -> Result<Seek, CorruptSegment> {
         loop {
-            if let Some(current) = self.keys.current().filter(|current| *current >= key) {
-                return Ok(Seek::reached(current.cmp(key), self.next.saturating_sub(1)));
+            let ordering = self.keys.current().map(|current| compare(current, key));
+            if let Some(reached @ (Ordering::Equal | Ordering::Greater)) = ordering {
+                return Ok(Seek::reached(reached, self.next.saturating_sub(1)));
             }
             if self.next >= end {
                 return Ok(Seek::Past);
@@ -272,7 +278,6 @@ impl Seek {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::groups::GROUP;
 
     fn keys(count: usize) -> Vec<Vec<u8>> {
         (0..count)
@@ -306,7 +311,7 @@ mod tests {
 
     #[test]
     fn groups_answer_lookups_and_scans() {
-        for count in [1, GROUP, GROUP.saturating_add(1), 200] {
+        for count in [1, KEY_GROUP, KEY_GROUP.saturating_add(1), 200] {
             let keys = keys(count);
             let mut bytes = Vec::new();
             put_key_block(&mut bytes, &keys).unwrap();
@@ -348,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_misplaced_group_start_is_an_error() {
-        let keys = keys(GROUP.saturating_add(1));
+        let keys = keys(KEY_GROUP.saturating_add(1));
         let mut bytes = Vec::new();
         put_key_block(&mut bytes, &keys).unwrap();
         // The table's one start, moved a byte on.

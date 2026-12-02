@@ -1,16 +1,44 @@
-//! Little-endian integers and LEB128 varints: the writer's `put_*` and the reader's [`Cursor`].
+//! Little-endian integers and LEB128 varints: the writer's `put_*` and the reader's [`Cursor`],
+//! and [`compare`] for byte strings.
 //!
 //! Every read is bounded by its slice, so a damaged length or count is an error, never a read
 //! past the end.
 
 use crate::error::CorruptSegment;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 /// The bit of a varint byte that says another byte follows.
 const CONTINUES: u8 = 0x80;
 
 /// The most bytes a `u64` takes as LEB128.
 const MAX_VARINT: usize = 10;
+
+/// Orders byte strings as `<[u8]>::cmp` does, eight bytes at a time.
+///
+/// The slice order calls `memcmp`, which on `wasm32` compares a byte per step; keys and terms
+/// are compared on every lookup, so this compares big-endian words instead.
+pub(crate) fn compare(left: &[u8], right: &[u8]) -> Ordering {
+    let (left_words, _) = left.as_chunks::<8>();
+    let (right_words, _) = right.as_chunks::<8>();
+    let mut same = 0_usize;
+    for (left_word, right_word) in left_words.iter().zip(right_words) {
+        let (left_word, right_word) = (
+            u64::from_le_bytes(*left_word),
+            u64::from_le_bytes(*right_word),
+        );
+        let differ = left_word ^ right_word;
+        if differ != 0 {
+            // The first differing byte is the lowest set one of the little-endian words.
+            let shift = differ.trailing_zeros() & !7;
+            return ((left_word >> shift) & 0xFF).cmp(&((right_word >> shift) & 0xFF));
+        }
+        same = same.saturating_add(8);
+    }
+    let left_tail = left.get(same..).unwrap_or_default();
+    let right_tail = right.get(same..).unwrap_or_default();
+    left_tail.cmp(right_tail)
+}
 
 /// Appends `value` as LEB128: seven bits per byte, low first, the top bit set on every byte but
 /// the last.
