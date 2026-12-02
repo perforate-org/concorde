@@ -384,17 +384,13 @@ fn out_of_order_entries_are_errors() {
         },
     ];
     let image = write(&docs);
-    // The second key, front-coded as "shares 2, then `2`", repeats the first.
+    // The second key, front-coded as "shares 2, then `2`", repeats the first. It is the last
+    // key, which opening reads.
     let keys = patched(&image, &[2, 1, b'2'], &[2, 1, b'1']);
-    let segment = Segment::open(&keys).unwrap();
-    assert_eq!(segment.key(1), Err(CorruptSegment::Order));
-    assert_eq!(segment.docid(b"kq2"), Err(CorruptSegment::Order));
+    assert_eq!(Segment::open(&keys).err(), Some(CorruptSegment::Order));
     // A key sharing more than the previous key holds.
     let shared = patched(&image, &[2, 1, b'2'], &[9, 1, b'2']);
-    assert_eq!(
-        Segment::open(&shared).unwrap().key(1),
-        Err(CorruptSegment::Order)
-    );
+    assert_eq!(Segment::open(&shared).err(), Some(CorruptSegment::Order));
     // The same for the second term: field 0's key "\0\0zx2" shares four bytes.
     let terms = patched(&image, &[4, 1, b'2'], &[4, 1, b'1']);
     let segment = Segment::open(&terms).unwrap();
@@ -407,6 +403,37 @@ fn out_of_order_entries_are_errors() {
     assert_eq!(
         segment.term(BODY, b"zx2").unwrap_err(),
         CorruptSegment::Order
+    );
+}
+
+#[test]
+fn hits_of_several_segments_order_by_score_before_key() {
+    let doc = |key: &[u8], body: &[&str]| Doc {
+        key: key.to_vec(),
+        body: body.iter().map(|unit| (*unit).to_owned()).collect(),
+        tags: vec![],
+    };
+    // The lower key scores lower: a long document in the first segment, a short one in the
+    // second. Equal scores, one per segment, then order by key.
+    let first = write(&[doc(b"a", &["x", "y", "y", "y", "y"]), doc(b"c", &["x"])]);
+    let second = write(&[doc(b"b", &["x"]), doc(b"d", &["x", "y", "y", "y", "y"])]);
+    let (first, second) = (
+        Segment::open(&first).unwrap(),
+        Segment::open(&second).unwrap(),
+    );
+    let none = DeletedDocs::new();
+    let views = [View::new(&first, &none), View::new(&second, &none)];
+    let found = search(&views, BODY, &[b"x"], Bm25Params::default(), 10).unwrap();
+    let keys: Vec<&[u8]> = found.iter().map(concorde_segment::Found::key).collect();
+    assert_eq!(keys, [&b"b"[..], b"c", b"a", b"d"]);
+    assert!(found.windows(2).all(|w| w[0].score() >= w[1].score()));
+    // A cut inside the tie keeps the lower key.
+    let top = search(&views, BODY, &[b"x"], Bm25Params::default(), 1).unwrap();
+    assert_eq!(
+        top.iter()
+            .map(concorde_segment::Found::key)
+            .collect::<Vec<_>>(),
+        [&b"b"[..]]
     );
 }
 

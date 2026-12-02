@@ -94,6 +94,8 @@ pub enum BuildError {
     DuplicateKey(alloc::vec::Vec<u8>),
     /// The segment would hold more documents than a `u32` docid counts.
     TooManyDocuments,
+    /// A key or dictionary block's groups would start past a 32-bit offset.
+    BlockTooLarge,
     /// A posting list cannot be encoded (it would outgrow its layout's 32-bit offsets).
     Postings(EncodeError),
 }
@@ -104,6 +106,7 @@ impl fmt::Display for BuildError {
             Self::UnknownField(field) => write!(f, "field {} is not in the schema", field.get()),
             Self::DuplicateKey(key) => write!(f, "two documents have key {key:02x?}"),
             Self::TooManyDocuments => f.write_str("too many documents for one segment"),
+            Self::BlockTooLarge => f.write_str("keys or terms too long for one block"),
             Self::Postings(error) => write!(f, "posting list cannot be encoded: {error}"),
         }
     }

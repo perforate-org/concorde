@@ -14,27 +14,29 @@
 //! Integers are little-endian; "varint" is LEB128 and "bytes" a varint length then the bytes.
 //!
 //! - **Term dictionary.** Terms sort by their term key (field number big-endian, then the term's
-//!   bytes) and are packed into blocks of about [`TERM_BLOCK_BYTES`]: an entry count, then per
-//!   term the bytes it shares with the previous term of the block (varint), the rest (bytes), its
-//!   document frequency, and the lengths of its posting list and impact table (varints). The term
-//!   index holds per block its first key (bytes) and the offsets of the block, of its first posting
-//!   list and of its first impact table (varints); a term's lists follow its predecessors' in the
-//!   block.
+//!   bytes) and are packed into blocks of about [`TERM_BLOCK_BYTES`], front-coded in groups of
+//!   [`GROUP`](crate::groups::GROUP) behind a table of group starts
+//!   ([`crate::term_block`]); each entry holds its document frequency and the lengths of its
+//!   posting list and impact table. The term index holds per block its first key (bytes) and the
+//!   offsets of the block, of its first posting list and of its first impact table (varints); a
+//!   term's lists follow its predecessors' in the block.
 //! - **Postings.** Each term's list as `concorde-index` encodes it, with frequencies or without,
 //!   as its field says. A list longer than one block of 128 postings has its `concorde-rank`
 //!   impact table; a shorter one has none and builds it from the norms when read.
-//! - **Documents.** Docids follow key order. Keys are packed [`KEY_BLOCK`] to a block, each as the
-//!   bytes it shares with the previous key of the block (varint) and the rest (bytes); the key
-//!   index holds per block its first key (bytes) and offset (varint). So docid → key is one block
-//!   read and key → docid a binary search over the index, then one block.
+//! - **Documents.** Docids follow key order. Keys are packed [`KEY_BLOCK`] to a block, front-coded
+//!   in groups of [`GROUP`](crate::groups::GROUP) behind a table of group starts
+//!   ([`crate::key_block`]); the key index holds per block its first key (bytes) and offset
+//!   (varint). So docid → key is one block read and one group decoded, and key → docid a binary
+//!   search over the index, then over the block's groups, then one group.
 //! - **Lengths.** Per field, each document's analyzed length; norms are the one-byte
 //!   `FieldNorm` of each, for ranking. Lengths stay exact so merges keep exact statistics.
 
 use crate::bytes::{Cursor, put_bytes, put_len, put_varint};
 use crate::error::{BuildError, CorruptSegment};
 use crate::field::{Analyzer, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
-use crate::front::put_front_coded;
+use crate::key_block::put_key_block;
 use crate::source::{Source, Span, read_span};
+use crate::term_block::TermBlockWriter;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use concorde_index::{LOGICAL_BLOCK_SIZE, Posting, encode_freq_varint, encode_varint};
@@ -163,7 +165,7 @@ impl Draft {
             dictionary.push(key, postings, *spec, column)?;
         }
         let (term_index, term_blocks, term_block_count) = dictionary.finish();
-        let (key_index, keys) = self.key_sections();
+        let (key_index, keys) = self.key_sections()?;
         let lengths: Vec<Vec<u8>> = self
             .lengths
             .iter()
@@ -238,19 +240,15 @@ impl Draft {
     }
 
     /// The key index and the key blocks.
-    fn key_sections(&self) -> (Vec<u8>, Vec<u8>) {
+    fn key_sections(&self) -> Result<(Vec<u8>, Vec<u8>), BuildError> {
         let mut index = Vec::new();
         let mut blocks = Vec::new();
         for block in self.keys.chunks(KEY_BLOCK) {
             put_bytes(&mut index, block.first().map_or(&[][..], Vec::as_slice));
             put_len(&mut index, blocks.len());
-            let mut previous: &[u8] = &[];
-            for key in block {
-                put_front_coded(&mut blocks, previous, key);
-                previous = key;
-            }
+            put_key_block(&mut blocks, block)?;
         }
-        (index, blocks)
+        Ok((index, blocks))
     }
 }
 
@@ -267,10 +265,7 @@ struct Dictionary {
     postings: Vec<u8>,
     impacts: Vec<u8>,
     block_count: u32,
-    /// The open block: its entries, its entry count and the previous key in it.
-    open: Vec<u8>,
-    open_entries: u32,
-    previous: Vec<u8>,
+    open: TermBlockWriter,
 }
 
 impl Dictionary {
@@ -282,12 +277,11 @@ impl Dictionary {
         spec: FieldSpec,
         norms: &[u8],
     ) -> Result<(), BuildError> {
-        if self.open_entries == 0 {
+        if self.open.is_empty() {
             put_bytes(&mut self.index, key);
             put_len(&mut self.index, self.blocks.len());
             put_len(&mut self.index, self.postings.len());
             put_len(&mut self.index, self.impacts.len());
-            self.previous.clear();
         }
         let docids: Vec<u32> = postings.iter().map(|posting| posting.docid()).collect();
         let list = match spec.frequencies() {
@@ -298,15 +292,10 @@ impl Dictionary {
             Frequencies::Omitted => encode_varint(&docids)?,
         };
         let impacts = impacts_of(postings, spec, norms);
-        put_front_coded(&mut self.open, &self.previous, key);
-        put_len(&mut self.open, postings.len());
-        put_len(&mut self.open, list.len());
-        put_len(&mut self.open, impacts.len());
+        self.open
+            .push(key, postings.len(), list.len(), impacts.len())?;
         self.postings.extend_from_slice(&list);
         self.impacts.extend_from_slice(&impacts);
-        self.previous.clear();
-        self.previous.extend_from_slice(key);
-        self.open_entries = self.open_entries.saturating_add(1);
         if self.open.len() >= TERM_BLOCK_BYTES {
             self.close();
         }
@@ -315,12 +304,10 @@ impl Dictionary {
 
     /// Closes the open block, if it has entries.
     fn close(&mut self) {
-        if self.open_entries == 0 {
+        if self.open.is_empty() {
             return;
         }
-        put_varint(&mut self.blocks, u64::from(self.open_entries));
-        self.blocks.append(&mut self.open);
-        self.open_entries = 0;
+        self.open.finish(&mut self.blocks);
         self.block_count = self.block_count.saturating_add(1);
     }
 
@@ -640,9 +627,10 @@ mod tests {
         let layout = Layout::parse(&image).unwrap();
         let blocks = layout.term_block_count();
         assert!(blocks > 1 && blocks < 10, "{blocks} blocks");
-        // Front coding: each 32-digit term repeats most of the previous one.
+        // Front coding: each 32-digit term repeats most of the previous one, except that every
+        // 16th is written whole after its group start.
         assert!(
-            layout.term_blocks().len() < 400 * 20,
+            layout.term_blocks().len() < 400 * 24,
             "{}",
             layout.term_blocks().len()
         );

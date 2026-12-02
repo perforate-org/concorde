@@ -1,5 +1,6 @@
 pub mod concorde_segment
 #[non_exhaustive] pub enum concorde_segment::BuildError
+pub concorde_segment::BuildError::BlockTooLarge
 pub concorde_segment::BuildError::DuplicateKey(alloc::vec::Vec<u8>)
 pub concorde_segment::BuildError::Postings(concorde_index::error::EncodeError)
 pub concorde_segment::BuildError::TooManyDocuments
