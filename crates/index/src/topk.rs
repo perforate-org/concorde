@@ -13,7 +13,9 @@
 //! frontier-block bound cannot beat its worst hit, moves every list past the earliest frontier
 //! block end: no document up to it can qualify, since each list contributes at most its frontier
 //! block's bound to such a document. When every frontier block runs to the end of its list, no
-//! remaining document can qualify. The loop allocates nothing.
+//! remaining document can qualify. Once one list is left (from the start, for a one-term query),
+//! there is nothing to order or sum: each of its blocks is skipped whole or scored posting by
+//! posting without a round per posting. The loop allocates nothing.
 
 // Every round runs these helpers once per list and posting; left to the inliner, the driver keeps
 // some as calls and passes their `Result`s through memory.
@@ -226,6 +228,10 @@ pub fn topk_disjunctive_at_least<R: PostingReader, S: Scorer>(
         let Some(active) = lists.get_mut(live..).filter(|active| !active.is_empty()) else {
             break;
         };
+        if let [last] = active {
+            drain(last, &mut heap, k, floor)?;
+            break;
+        }
         match prune(active, threshold(&heap, k, floor))? {
             Round::Done => break,
             Round::Skipped => sort_by_frontier(lists),
@@ -243,6 +249,50 @@ pub fn topk_disjunctive_at_least<R: PostingReader, S: Scorer>(
     let mut hits: Vec<Hit> = heap.into_iter().map(|Reverse(hit)| hit).collect();
     hits.sort_unstable_by_key(|&hit| Reverse(hit));
     Ok(hits)
+}
+
+/// Finishes the query on the one list left: no frontiers to order or sum, so each block is either
+/// skipped whole or scored posting by posting, with the frontier read once per block.
+#[inline(always)]
+fn drain<R: PostingReader, S: Scorer>(
+    list: &mut QueryList<R, S>,
+    heap: &mut BinaryHeap<Reverse<Hit>>,
+    k: usize,
+    floor: u32,
+) -> Result<(), CorruptPostings> {
+    while list.frontier().is_some() {
+        let Threshold::Required(required) = threshold(heap, k, floor) else {
+            break;
+        };
+        if list.frontier_bound() < required {
+            let Some(next) = list.next_block() else {
+                break;
+            };
+            list.skip_to(next)?;
+            continue;
+        }
+        // Postings past the block that the reader reaches on the way are scored too: scoring a
+        // document never loses one, only skipping does.
+        let block = list.bound.block;
+        while posting_block(list.reader.pos()) == block {
+            let Some(posting) = list.reader.next_step()? else {
+                break;
+            };
+            let score = list.scorer.score(posting);
+            if score >= floor {
+                admit(
+                    heap,
+                    k,
+                    Hit {
+                        score,
+                        docid: posting.docid(),
+                    },
+                );
+            }
+        }
+        list.refresh()?;
+    }
+    Ok(())
 }
 
 /// What a candidate must score to enter the heap.

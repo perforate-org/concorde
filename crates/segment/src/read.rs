@@ -367,6 +367,87 @@ impl<S: Source> Segment<S> {
         ))
     }
 
+    /// The keys of `docids` (ascending), each key block read and each group decoded at most once.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment::Order`] when `docids` are not ascending or one is past the last
+    /// document, and [`CorruptSegment`] when a key block holding one is damaged.
+    pub fn keys_of(&self, docids: &[u32]) -> Result<Vec<Vec<u8>>, CorruptSegment> {
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(docids.len());
+        let blocks = docids.chunk_by(|a, b| key_block_of(*a) == key_block_of(*b));
+        for chunk in blocks {
+            let Some(&first) = chunk.first() else {
+                continue;
+            };
+            let block = key_block_of(first);
+            let start = block.saturating_mul(KEY_BLOCK);
+            let within = chunk.iter().map(|&docid| {
+                usize::try_from(docid)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(start)
+            });
+            self.with_key_block(block, |groups| {
+                groups.keys_at(within, |_, key| keys.push(key.to_vec()))
+            })?;
+        }
+        if keys.len() == docids.len() && docids.is_sorted() {
+            Ok(keys)
+        } else {
+            Err(CorruptSegment::Order)
+        }
+    }
+
+    /// The docids of `keys` (ascending), `None` for each the segment does not hold; each key
+    /// block is read at most once.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment`] when a key block that would hold one is damaged.
+    pub fn docids_of<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+    ) -> Result<Vec<Option<u32>>, CorruptSegment> {
+        let block_of = |key: &K| {
+            let key = key.as_ref();
+            if key > self.last_key.as_slice() {
+                return None;
+            }
+            self.key_index
+                .partition_point(|block| block.first.as_slice() <= key)
+                .checked_sub(1)
+        };
+        let mut docids = Vec::with_capacity(keys.len());
+        for chunk in keys.chunk_by(|a, b| block_of(a) == block_of(b)) {
+            docids.extend(self.docids_in(chunk.first().and_then(block_of), chunk)?);
+        }
+        Ok(docids)
+    }
+
+    /// The docids of `keys` (ascending) in key block `block`, `None` for each it does not hold
+    /// and for all of them when there is no block.
+    fn docids_in<K: AsRef<[u8]>>(
+        &self,
+        block: Option<usize>,
+        keys: &[K],
+    ) -> Result<Vec<Option<u32>>, CorruptSegment> {
+        let mut docids = alloc::vec![None; keys.len()];
+        let Some(block) = block else {
+            return Ok(docids);
+        };
+        let mut found = Vec::new();
+        self.with_key_block(block, |groups| {
+            groups.positions(keys.iter().enumerate(), |at, index| found.push((at, index)))
+        })?;
+        let base = block.saturating_mul(KEY_BLOCK);
+        for (at, index) in found {
+            if let Some(slot) = docids.get_mut(at) {
+                *slot = u32::try_from(base.saturating_add(index)).ok();
+            }
+        }
+        Ok(docids)
+    }
+
     /// Every document key, in docid order.
     pub(crate) fn keys(&self) -> Result<Vec<Vec<u8>>, CorruptSegment> {
         let mut keys = Vec::new();
@@ -399,6 +480,14 @@ impl<S: Source> Segment<S> {
             .min(KEY_BLOCK);
         read(&KeyGroups::new(&bytes, &entry.first, count)?)
     }
+}
+
+/// The key block holding `docid`.
+fn key_block_of(docid: u32) -> usize {
+    usize::try_from(docid)
+        .unwrap_or(usize::MAX)
+        .checked_div(KEY_BLOCK)
+        .unwrap_or(0)
 }
 
 /// Decodes the term index: `count` blocks, first keys strictly increasing.

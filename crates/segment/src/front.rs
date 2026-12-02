@@ -46,6 +46,11 @@ impl<'a> FrontCoded<'a> {
         }
     }
 
+    /// The key read last, `None` before the first.
+    pub(crate) fn current(&self) -> Option<&[u8]> {
+        (self.decoded > 0).then_some(self.key.as_slice())
+    }
+
     /// Reads the next key from `cursor`.
     ///
     /// # Errors

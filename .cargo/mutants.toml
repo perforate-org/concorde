@@ -29,6 +29,12 @@ exclude_re = [
     # The floor only lets a segment's driver skip hits that cannot reach the top k; with a lower
     # floor it returns them and the merge drops them.
     'replace floor -> u32 with',
+    # A walk reused past its group or reopened before its key decodes the same keys: group
+    # starts are whole keys. The checks only choose the shorter decoding.
+    "replace == with != in KeyGroups<'a>::walk_in",
+    "replace <= with > in KeyGroups<'a>::positions",
+    # A word's base docid has its low six bits clear, so adding the bit with `^` is `|`.
+    'replace \| with \^ in DeletedDocs::next',
     # `low_seven` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
     'replace \| with \^ in put_varint',
 ]

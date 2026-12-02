@@ -3,12 +3,24 @@
 use crate::field::Frequencies;
 use alloc::vec::Vec;
 use concorde_index::{CorruptPostings, FreqVarintReader, Posting, PostingReader, VarintReader};
+use core::ops::RangeInclusive;
 
 /// Documents of one segment that are deleted: their postings stay in the image until a merge
 /// drops them, and readers skip them.
 pub trait Deletions {
+    /// The first run of live docids from `docid` on, `None` when every one is deleted: every
+    /// docid from `docid` to the run's start is deleted, and every one in the run live.
+    ///
+    /// Readers ask only when a posting passes the run they know, and jump to the next run's
+    /// start with the list's skip index. A set with few deletions answers long runs, so most
+    /// postings cost a comparison; a set that deletes all but a few documents (a candidate
+    /// filter) answers short runs far apart, so the postings between them are never decoded.
+    fn live_run(&self, docid: u32) -> Option<RangeInclusive<u32>>;
+
     /// Whether `docid` is deleted.
-    fn is_deleted(&self, docid: u32) -> bool;
+    fn is_deleted(&self, docid: u32) -> bool {
+        self.live_run(docid).is_none_or(|run| *run.start() != docid)
+    }
 }
 
 /// A set of deleted docids as a bitset.
@@ -48,6 +60,26 @@ impl DeletedDocs {
         self.count
     }
 
+    /// The first docid from `docid` on that is `wanted`; `None` when none is up to `u32::MAX`.
+    /// Every docid past the last word is live.
+    fn next(&self, docid: u32, wanted: Docs) -> Option<u32> {
+        let mut at = docid;
+        loop {
+            let (word, bit) = locate(at);
+            let Some(&bits) = self.words.get(word) else {
+                return (wanted == Docs::Live).then_some(at);
+            };
+            let matching = match wanted {
+                Docs::Deleted => bits,
+                Docs::Live => !bits,
+            } & !bit.wrapping_sub(1);
+            if matching != 0 {
+                return Some((at & !63) | matching.trailing_zeros());
+            }
+            at = (at | 63).checked_add(1)?;
+        }
+    }
+
     /// Whether no document is deleted.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -66,10 +98,26 @@ impl FromIterator<u32> for DeletedDocs {
 }
 
 impl Deletions for DeletedDocs {
+    fn live_run(&self, docid: u32) -> Option<RangeInclusive<u32>> {
+        let start = self.next(docid, Docs::Live)?;
+        let end = self
+            .next(start, Docs::Deleted)
+            .and_then(|deleted| deleted.checked_sub(1))
+            .unwrap_or(u32::MAX);
+        Some(start..=end)
+    }
+
     fn is_deleted(&self, docid: u32) -> bool {
         let (word, bit) = locate(docid);
         self.words.get(word).is_some_and(|bits| bits & bit != 0)
     }
+}
+
+/// Which documents a scan of a [`DeletedDocs`] looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Docs {
+    Deleted,
+    Live,
 }
 
 /// The word and bit of `docid` in a bitset.
@@ -173,6 +221,19 @@ enum Frontier {
     Unchecked,
     /// The frontier is live, or the list is consumed.
     Live,
+    /// Every remaining posting is deleted.
+    Done,
+}
+
+/// What checking one docid against the deletions found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    /// It is live.
+    Live,
+    /// It is deleted, and the inner reader moved to the start of the next live run.
+    Moved,
+    /// It and every later docid are deleted.
+    Done,
 }
 
 /// A reader that hides deleted documents.
@@ -183,6 +244,9 @@ pub(crate) struct LiveReader<'d, R> {
     inner: R,
     deleted: &'d dyn Deletions,
     frontier: Frontier,
+    /// The last docid of the live run the reader is in: the reader never moves back, so every
+    /// docid it meets up to this one is live.
+    live_through: Option<u32>,
 }
 
 impl<R: core::fmt::Debug> core::fmt::Debug for LiveReader<'_, R> {
@@ -200,19 +264,41 @@ impl<'d, R: PostingReader> LiveReader<'d, R> {
             inner,
             deleted,
             frontier: Frontier::Unchecked,
+            live_through: None,
         }
     }
 
-    /// Moves the inner reader past deleted postings.
+    /// Checks `docid`, which the inner reader has reached, asking for the next live run only when
+    /// `docid` is past the one known.
+    fn check(&mut self, docid: u32) -> Result<Check, CorruptPostings> {
+        if self.live_through.is_some_and(|last| docid <= last) {
+            return Ok(Check::Live);
+        }
+        let Some(run) = self.deleted.live_run(docid) else {
+            return Ok(Check::Done);
+        };
+        self.live_through = Some(*run.end());
+        if *run.start() == docid {
+            return Ok(Check::Live);
+        }
+        let _landed = self.inner.advance(*run.start())?;
+        Ok(Check::Moved)
+    }
+
+    /// Moves the inner reader's frontier to the next live posting.
     fn skip_deleted(&mut self) -> Result<(), CorruptPostings> {
-        if self.frontier == Frontier::Live {
+        if self.frontier != Frontier::Unchecked {
             return Ok(());
         }
         while let Some(docid) = self.inner.peek()? {
-            if !self.deleted.is_deleted(docid) {
-                break;
+            match self.check(docid)? {
+                Check::Live => break,
+                Check::Moved => {}
+                Check::Done => {
+                    self.frontier = Frontier::Done;
+                    return Ok(());
+                }
             }
-            let _deleted = self.inner.next_step()?;
         }
         self.frontier = Frontier::Live;
         Ok(())
@@ -234,22 +320,48 @@ impl<R: PostingReader> PostingReader for LiveReader<'_, R> {
 
     fn peek(&mut self) -> Result<Option<u32>, CorruptPostings> {
         self.skip_deleted()?;
-        self.inner.peek()
+        match self.frontier {
+            Frontier::Done => Ok(None),
+            Frontier::Unchecked | Frontier::Live => self.inner.peek(),
+        }
     }
 
     fn tf(&mut self) -> Result<Option<u8>, CorruptPostings> {
         self.skip_deleted()?;
-        self.inner.tf()
+        match self.frontier {
+            Frontier::Done => Ok(None),
+            Frontier::Unchecked | Frontier::Live => self.inner.tf(),
+        }
     }
 
+    /// Consumes postings until a live one, which it returns: one decode each, without peeking
+    /// first.
     fn next_step(&mut self) -> Result<Option<Posting>, CorruptPostings> {
-        self.skip_deleted()?;
-        let step = self.inner.next_step()?;
-        self.frontier = Frontier::Unchecked;
-        Ok(step)
+        match self.frontier {
+            Frontier::Done => return Ok(None),
+            Frontier::Live => {
+                self.frontier = Frontier::Unchecked;
+                return self.inner.next_step();
+            }
+            Frontier::Unchecked => {}
+        }
+        while let Some(posting) = self.inner.next_step()? {
+            match self.check(posting.docid())? {
+                Check::Live => return Ok(Some(posting)),
+                Check::Moved => {}
+                Check::Done => {
+                    self.frontier = Frontier::Done;
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn advance(&mut self, target: u32) -> Result<Option<u32>, CorruptPostings> {
+        if self.frontier == Frontier::Done {
+            return Ok(None);
+        }
         let _landed = self.inner.advance(target)?;
         self.frontier = Frontier::Unchecked;
         self.peek()
@@ -273,6 +385,24 @@ mod tests {
     }
 
     #[test]
+    fn deleted_docs_name_the_next_live_run() {
+        let deleted: DeletedDocs = (0..200).filter(|&docid| docid != 130).collect();
+        assert_eq!(deleted.live_run(0), Some(130..=130));
+        assert_eq!(deleted.live_run(130), Some(130..=130));
+        assert_eq!(deleted.live_run(131), Some(200..=u32::MAX));
+        assert_eq!(deleted.live_run(5000), Some(5000..=u32::MAX));
+        let gaps: DeletedDocs = [10, 70].into_iter().collect();
+        assert_eq!(gaps.live_run(0), Some(0..=9));
+        assert_eq!(gaps.live_run(10), Some(11..=69));
+        let tail: DeletedDocs = (u32::MAX - 70..=u32::MAX).collect();
+        assert_eq!(tail.live_run(u32::MAX - 70), None);
+        assert_eq!(tail.live_run(0), Some(0..=u32::MAX - 71));
+        // The trait's own test of one docid.
+        let allowed = Allowed(alloc::vec![7]);
+        assert!(!allowed.is_deleted(7) && allowed.is_deleted(6) && allowed.is_deleted(8));
+    }
+
+    #[test]
     fn block_ends_are_the_stored_lists() {
         let docids: Vec<u32> = (1..=300).collect();
         for frequencies in [Frequencies::Kept, Frequencies::Omitted] {
@@ -289,6 +419,44 @@ mod tests {
             assert!(alloc::format!("{live:?}").starts_with("LiveReader"));
             assert_eq!(live.len(), 300);
         }
+    }
+
+    /// Every docid outside a few, as a candidate filter states it.
+    struct Allowed(Vec<u32>);
+
+    impl Deletions for Allowed {
+        fn live_run(&self, docid: u32) -> Option<RangeInclusive<u32>> {
+            let next = *self.0.get(self.0.partition_point(|&a| a < docid))?;
+            Some(next..=next)
+        }
+    }
+
+    #[test]
+    fn live_readers_jump_to_where_deletions_say() {
+        let docids: Vec<u32> = (0..1000).map(|n| n * 2).collect();
+        let list = concorde_index::encode_varint(&docids).unwrap();
+        let allowed = Allowed(alloc::vec![3, 4, 900, 1500, 5000]);
+        let reader = ListReader::new(&list, Frequencies::Omitted).unwrap();
+        let mut live = LiveReader::new(reader, &allowed);
+        let mut found = Vec::new();
+        while let Some(docid) = live.next().unwrap() {
+            found.push(docid);
+        }
+        assert_eq!(found, [4, 900, 1500]);
+        let mut live = LiveReader::new(
+            ListReader::new(&list, Frequencies::Omitted).unwrap(),
+            &allowed,
+        );
+        assert_eq!(live.advance(1000).unwrap(), Some(1500));
+        assert_eq!(live.advance(1600).unwrap(), None);
+        assert_eq!(live.tf().unwrap(), None);
+        assert_eq!(live.next_step().unwrap(), None);
+        assert_eq!(live.advance(0).unwrap(), None);
+        let none = Allowed(Vec::new());
+        let mut live =
+            LiveReader::new(ListReader::new(&list, Frequencies::Omitted).unwrap(), &none);
+        assert_eq!(live.peek().unwrap(), None);
+        assert_eq!(live.tf().unwrap(), None);
     }
 
     #[test]

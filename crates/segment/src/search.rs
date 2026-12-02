@@ -194,27 +194,66 @@ fn floor(ranked: &[Ranked], k: usize) -> u32 {
         .map_or(0, |hit| hit.score)
 }
 
-/// The best `k` of `ranked` (best first, then by view and docid) with their keys, ordered by score
-/// and then key. Reads only the keys it returns, and for the score the `k`-th hit has, one more
-/// per segment.
+/// The best `k` of `ranked` (best first, then by view and docid, each scoring at least the
+/// `k`-th) with their keys, ordered by score and then key. Every hit scoring above the `k`-th is
+/// returned, so their keys are read in one batch per segment; of the hits tying with the `k`-th,
+/// which the cut may split, keys are read one at a time and only as far as the cut.
 fn with_keys<S: Source>(
     views: &[View<'_, S>],
     ranked: &[Ranked],
     k: usize,
 ) -> Result<Vec<Found>, CorruptSegment> {
-    let mut found: Vec<Found> = Vec::with_capacity(k.min(ranked.len()));
-    for tied in ranked.chunk_by(|a, b| a.score == b.score) {
-        let room = k.saturating_sub(found.len());
-        if room == 0 {
-            break;
-        }
-        merge_tied(views, tied, room, &mut found)?;
+    let sure = k
+        .checked_sub(1)
+        .and_then(|at| ranked.get(at))
+        .map_or(ranked.len(), |kth| {
+            ranked.partition_point(|hit| hit.score > kth.score)
+        });
+    let (sure, tied) = ranked.split_at(sure);
+    let mut found: Vec<Found> = sure
+        .iter()
+        .zip(keys_of(views, sure)?)
+        .map(|(hit, key)| Found {
+            view: hit.view,
+            docid: hit.docid,
+            score: hit.score,
+            key,
+        })
+        .collect();
+    for same in found.chunk_by_mut(|a, b| a.score == b.score) {
+        same.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     }
+    // The `k`-th hit is among the tied ones whenever there are any, so there is room.
+    merge_tied(views, tied, k.saturating_sub(found.len()), &mut found)?;
     Ok(found)
 }
 
-/// Appends up to `room` of `tied` (one score, ordered by view and docid) to `found` in key order:
-/// within a segment docids follow keys, so the hits merge segment by segment.
+/// The keys of `hits`, in their order, read a segment at a time in docid order.
+fn keys_of<S: Source>(
+    views: &[View<'_, S>],
+    hits: &[Ranked],
+) -> Result<Vec<Vec<u8>>, CorruptSegment> {
+    let mut order: Vec<(usize, &Ranked)> = hits.iter().enumerate().collect();
+    order.sort_unstable_by_key(|(_, hit)| (hit.view, hit.docid));
+    let mut keys: Vec<Vec<u8>> = alloc::vec![Vec::new(); hits.len()];
+    for segment in order.chunk_by(|(_, a), (_, b)| a.view == b.view) {
+        let view = segment
+            .first()
+            .and_then(|(_, hit)| views.get(hit.view))
+            .ok_or(CorruptSegment::Order)?;
+        let docids: Vec<u32> = segment.iter().map(|(_, hit)| hit.docid).collect();
+        for (&(at, _), key) in segment.iter().zip(view.segment.keys_of(&docids)?) {
+            if let Some(slot) = keys.get_mut(at) {
+                *slot = key;
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// Appends up to `room` of `tied` (one score, ordered by view and docid) to `found` in key order,
+/// reading only the keys it appends and one more per segment: within a segment docids follow
+/// keys, so the hits merge segment by segment.
 fn merge_tied<S: Source>(
     views: &[View<'_, S>],
     tied: &[Ranked],
