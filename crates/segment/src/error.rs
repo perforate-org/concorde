@@ -5,6 +5,7 @@
 //! that meets it instead of returning wrong postings.
 
 use crate::field::FieldId;
+use crate::spool::SpoolError;
 use concorde_index::{CorruptPostings, EncodeError};
 use concorde_rank::CorruptImpacts;
 use core::fmt;
@@ -98,6 +99,8 @@ pub enum BuildError {
     BlockTooLarge,
     /// A posting list cannot be encoded (it would outgrow its layout's 32-bit offsets).
     Postings(EncodeError),
+    /// The storage the segment is written to refused a write or lost one.
+    Spool(SpoolError),
 }
 
 impl fmt::Display for BuildError {
@@ -108,6 +111,7 @@ impl fmt::Display for BuildError {
             Self::TooManyDocuments => f.write_str("too many documents for one segment"),
             Self::BlockTooLarge => f.write_str("keys or terms too long for one block"),
             Self::Postings(error) => write!(f, "posting list cannot be encoded: {error}"),
+            Self::Spool(error) => error.fmt(f),
         }
     }
 }
@@ -117,6 +121,12 @@ impl core::error::Error for BuildError {}
 impl From<EncodeError> for BuildError {
     fn from(error: EncodeError) -> Self {
         Self::Postings(error)
+    }
+}
+
+impl From<SpoolError> for BuildError {
+    fn from(error: SpoolError) -> Self {
+        Self::Spool(error)
     }
 }
 
@@ -132,6 +142,11 @@ pub enum MergeError {
     SchemaMismatch,
     /// The merged segment cannot be written.
     Build(BuildError),
+    /// A resumed merge was given other inputs than it started with: other images, or a
+    /// different number of them.
+    InputsChanged,
+    /// A saved merge state is damaged.
+    BadState(CorruptSegment),
 }
 
 impl fmt::Display for MergeError {
@@ -141,6 +156,8 @@ impl fmt::Display for MergeError {
             Self::Corrupt(error) => write!(f, "merge input: {error}"),
             Self::SchemaMismatch => f.write_str("merge inputs have different schemas"),
             Self::Build(error) => write!(f, "merge output: {error}"),
+            Self::InputsChanged => f.write_str("merge inputs changed since the merge started"),
+            Self::BadState(error) => write!(f, "damaged merge state: {error}"),
         }
     }
 }

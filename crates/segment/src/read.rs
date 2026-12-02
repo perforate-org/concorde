@@ -203,12 +203,15 @@ impl<S: Source> Segment<S> {
     /// The statistics of `field`, or `None` when the segment does not have it.
     #[must_use]
     pub fn field(&self, field: FieldId) -> Option<FieldStats> {
-        self.entry(field).map(|entry| FieldStats {
-            spec: entry.spec(),
-            docs: self.doc_count(),
-            with_field: entry.with_field(),
-            total_len: entry.total_len(),
-            terms: entry.terms(),
+        self.entry(field).map(|entry| {
+            let totals = entry.totals();
+            FieldStats {
+                spec: entry.spec(),
+                docs: self.doc_count(),
+                with_field: totals.with_field(),
+                total_len: totals.total_len(),
+                terms: totals.terms(),
+            }
         })
     }
 
@@ -272,27 +275,34 @@ impl<S: Source> Segment<S> {
             .transpose()
     }
 
-    /// Every term key with its postings, in dictionary order.
-    pub(crate) fn terms(&self) -> Result<Vec<(Vec<u8>, TermPostings<'_>)>, CorruptSegment> {
+    /// Dictionary blocks in the image.
+    pub(crate) const fn term_block_count(&self) -> usize {
+        self.term_index.len()
+    }
+
+    /// The entries of dictionary block `at`, in order: each term key, its field's spec and where
+    /// its lists are.
+    pub(crate) fn term_entries(
+        &self,
+        at: usize,
+    ) -> Result<Vec<(Vec<u8>, FieldSpec, TermLists)>, CorruptSegment> {
         let mut raw = Vec::new();
-        for at in 0..self.term_index.len() {
-            self.with_term_block(at, |block| {
-                block.scan(|key, lists| raw.push((key.to_vec(), lists)))
-            })?;
-        }
+        self.with_term_block(at, |block| {
+            block.scan(|key, lists| raw.push((key.to_vec(), lists)))
+        })?;
         raw.into_iter()
-            .map(|(key, term)| {
+            .map(|(key, lists)| {
                 let spec = split_term_key(&key)
                     .and_then(|(field, _)| self.entry(field))
                     .ok_or(CorruptSegment::Order)?
                     .spec();
-                Ok((key, self.postings_of(term, spec)?))
+                Ok((key, spec, lists))
             })
             .collect()
     }
 
     /// Reads the lists of a dictionary entry as postings of a field `spec`.
-    fn postings_of(
+    pub(crate) fn postings_of(
         &self,
         lists: TermLists,
         spec: FieldSpec,
@@ -472,17 +482,41 @@ impl<S: Source> Segment<S> {
         })
     }
 
-    /// Every document key, in docid order.
-    pub(crate) fn keys(&self) -> Result<Vec<Vec<u8>>, CorruptSegment> {
-        let mut keys = Vec::new();
-        for block in 0..self.key_index.len() {
-            self.with_key_block(block, |block| block.scan(|key| keys.push(key.to_vec())))?;
+    /// The keys of key block `block`, in docid order.
+    pub(crate) fn key_block(&self, block: usize) -> Result<Vec<Vec<u8>>, CorruptSegment> {
+        let mut keys = Vec::with_capacity(KEY_BLOCK);
+        self.with_key_block(block, |groups| groups.scan(|key| keys.push(key.to_vec())))?;
+        Ok(keys)
+    }
+
+    /// The lengths in `field` of `count` documents whose first length starts `offset` bytes into
+    /// the field's lengths, and how many bytes they take; fewer past the last document.
+    pub(crate) fn lengths_at(
+        &self,
+        field: FieldId,
+        offset: usize,
+        count: usize,
+    ) -> Result<(Vec<u32>, usize), CorruptSegment> {
+        let Some(entry) = self.entry(field) else {
+            return Ok((alloc::vec![0; count], 0));
+        };
+        let section = entry.lengths();
+        let len = section
+            .len()
+            .saturating_sub(offset)
+            .min(count.saturating_mul(MAX_U32_VARINT));
+        let bytes = self.read(section.sub(offset, len)?)?;
+        let mut cursor = Cursor::new(&bytes);
+        let mut lengths = Vec::with_capacity(count);
+        while lengths.len() < count && !cursor.is_done() {
+            lengths.push(cursor.varint_u32()?);
         }
-        if keys.len() == usize::try_from(self.doc_count()).unwrap_or(usize::MAX) {
-            Ok(keys)
-        } else {
-            Err(CorruptSegment::Length)
-        }
+        Ok((lengths, cursor.offset()))
+    }
+
+    /// The checksum in the image's footer, which names its bytes.
+    pub(crate) const fn checksum(&self) -> u64 {
+        self.layout.checksum()
     }
 
     /// Reads key block `block` and hands it to `read`.
@@ -505,6 +539,9 @@ impl<S: Source> Segment<S> {
         read(&KeyGroups::new(&bytes, &entry.first, count)?)
     }
 }
+
+/// The most bytes a `u32` takes as LEB128.
+const MAX_U32_VARINT: usize = 5;
 
 /// The key block holding `docid`.
 fn key_block_of(docid: u32) -> usize {

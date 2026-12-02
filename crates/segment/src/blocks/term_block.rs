@@ -14,7 +14,7 @@
 
 use super::front::put_front_coded;
 use super::groups::{Groups, OFFSET_BYTES, put_offset, starts_group};
-use crate::bytes::{Cursor, compare, put_len};
+use crate::bytes::{Cursor, compare, put_bytes, put_len};
 use crate::error::{BuildError, CorruptSegment};
 use crate::source::Span;
 use alloc::vec::Vec;
@@ -117,7 +117,7 @@ impl Offsets {
 }
 
 /// The open block of a dictionary being written.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TermBlockWriter {
     entries: Vec<u8>,
     table: Vec<u8>,
@@ -168,6 +168,34 @@ impl TermBlockWriter {
         self.offsets.postings = self.offsets.postings.saturating_add(postings_len);
         self.offsets.impacts = self.offsets.impacts.saturating_add(impacts_len);
         Ok(())
+    }
+
+    /// Saves the open block: its entries and table so far, and where the next entry stands.
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        put_bytes(out, &self.entries);
+        put_bytes(out, &self.table);
+        put_len(out, self.count);
+        put_bytes(out, &self.previous);
+        put_len(out, self.offsets.postings);
+        put_len(out, self.offsets.impacts);
+    }
+
+    /// Takes up a block [`Self::encode`] saved.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment`] when the saved bytes are damaged.
+    pub(crate) fn decode(cursor: &mut Cursor<'_>) -> Result<Self, CorruptSegment> {
+        Ok(Self {
+            entries: cursor.bytes()?.to_vec(),
+            table: cursor.bytes()?.to_vec(),
+            count: cursor.len()?,
+            previous: cursor.bytes()?.to_vec(),
+            offsets: Offsets {
+                postings: cursor.len()?,
+                impacts: cursor.len()?,
+            },
+        })
     }
 
     /// Appends the block to `out` and starts a new one.

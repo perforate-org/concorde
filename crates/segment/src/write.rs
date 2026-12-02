@@ -1,10 +1,13 @@
 //! Writing documents as a new segment.
 
+use crate::build::{DocStage, Pace};
 use crate::error::BuildError;
 use crate::field::{FieldId, Schema};
-use crate::layout::{Draft, term_key};
+use crate::layout::term_key;
+use crate::spool::MemorySpool;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use concorde_index::Posting;
 
 /// One document as its analyzer left it: a key and, per field, the units of its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,25 +109,43 @@ impl SegmentWriter {
     /// [`BuildError::TooManyDocuments`] past `u32::MAX` documents, and
     /// [`BuildError::Postings`] when a posting list cannot be encoded.
     pub fn finish(self) -> Result<Vec<u8>, BuildError> {
-        let mut draft = Draft::new(self.schema);
+        let mut spool = MemorySpool::default();
+        let mut stage = DocStage::new(self.schema.clone());
+        let mut terms: BTreeMap<Vec<u8>, Vec<Posting>> = BTreeMap::new();
         for (key, fields) in self.docs {
-            let docid =
-                draft.add_document(key, |field| fields.get(&field).map_or(0, |text| text.len))?;
-            add_postings(&mut draft, docid, fields);
+            let lengths: Vec<u32> = self
+                .schema
+                .fields()
+                .iter()
+                .map(|spec| fields.get(&spec.id()).map_or(0, |text| text.len))
+                .collect();
+            let docid = stage.add(&mut spool, &key, &lengths)?;
+            add_postings(&mut terms, docid, fields);
         }
-        draft.encode()
+        let mut stage = stage.end(&mut spool)?;
+        for (key, postings) in terms {
+            stage.push(&mut spool, &key, &postings)?;
+        }
+        let mut assembly = stage.end(&mut spool)?;
+        let mut pace = Pace::new(|| true);
+        while assembly.step(&mut spool, &mut pace)?.is_none() {}
+        Ok(spool.into_image())
     }
 }
 
 /// Adds a document's postings: one per term of each field, its frequency capped at 255.
-fn add_postings(draft: &mut Draft, docid: u32, fields: BTreeMap<FieldId, FieldText>) {
-    let terms = fields.into_iter().flat_map(|(field, text)| {
+fn add_postings(
+    terms: &mut BTreeMap<Vec<u8>, Vec<Posting>>,
+    docid: u32,
+    fields: BTreeMap<FieldId, FieldText>,
+) {
+    let postings = fields.into_iter().flat_map(|(field, text)| {
         text.tfs
             .into_iter()
-            .map(move |(term, tf)| (field, term, tf))
+            .map(move |(term, tf)| (term_key(field, &term), tf))
     });
-    for (field, term, tf) in terms {
+    for (key, tf) in postings {
         let tf = u8::try_from(tf).unwrap_or(u8::MAX);
-        draft.add_posting(&term_key(field, &term), docid, tf);
+        terms.entry(key).or_default().push(Posting::new(docid, tf));
     }
 }

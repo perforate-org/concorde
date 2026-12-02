@@ -11,7 +11,8 @@ use concorde_index::Posting;
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, Norms};
 use concorde_segment::{
     Analyzer, BuildError, CorruptSegment, DeletedDocs, Document, FieldId, FieldSpec, Frequencies,
-    LengthNorms, MergeError, Schema, Segment, SegmentWriter, Source, View, merge, search,
+    LengthNorms, Merge, MergeError, Progress, Schema, Segment, SegmentWriter, Source, Spool,
+    SpoolError, Stream, View, merge, search,
 };
 use proptest::prelude::*;
 extern crate alloc;
@@ -509,14 +510,16 @@ fn damaged_headers_are_errors() {
         Segment::open(&[][..]).unwrap_err(),
         CorruptSegment::BadMagic
     );
+    // The header follows the sections: 62 bytes, then 35 per field, then the 14-byte footer.
+    let header = image.len() - 14 - (62 + 35 * 2);
     let mut format = image.clone();
-    format[4] = 9;
+    format[header + 4] = 9;
     assert_eq!(
         Segment::open(&format).unwrap_err(),
         CorruptSegment::UnsupportedFormat { format: 9 }
     );
     let mut options = image.clone();
-    options[64 + 2] = 1 << 2;
+    options[header + 62 + 2] = 1 << 2;
     assert_eq!(
         Segment::open(&options).unwrap_err(),
         CorruptSegment::UnsupportedOptions {
@@ -525,13 +528,246 @@ fn damaged_headers_are_errors() {
         }
     );
     let mut flipped = image.clone();
-    let last_body = flipped.len() - 13;
-    flipped[last_body] ^= 1;
+    // The last byte of the last lengths, which opening does not read.
+    flipped[header - 1] ^= 1;
     let segment = Segment::open(&flipped).unwrap();
     assert_eq!(segment.verify(), Err(CorruptSegment::Checksum));
+    let mut footer = image.clone();
+    footer[image.len() - 14] = 3;
+    assert!(Segment::open(&footer).is_err());
     let mut longer = image;
-    longer.insert(70, 0);
+    longer.insert(0, 0);
     assert!(Segment::open(&longer).is_err());
+}
+
+/// Streams in memory that, like a file or stable memory, keep what lies past a write: a step
+/// replayed from an older state overwrites its own bytes. It refuses writes once `room` bytes
+/// are written, if set.
+#[derive(Clone, Debug, Default)]
+struct Storage {
+    streams: BTreeMap<u32, Vec<u8>>,
+    room: Option<usize>,
+}
+
+impl Spool for Storage {
+    fn write(&mut self, stream: Stream, offset: u64, bytes: &[u8]) -> Result<(), SpoolError> {
+        if let Some(room) = self.room.as_mut() {
+            *room = room.checked_sub(bytes.len()).ok_or(SpoolError::new())?;
+        }
+        let held = self.streams.entry(stream.get()).or_default();
+        // Writes never leave a gap.
+        let at = usize::try_from(offset)
+            .ok()
+            .filter(|&at| at <= held.len())
+            .ok_or(SpoolError::new())?;
+        let end = at + bytes.len();
+        if held.len() < end {
+            held.resize(end, 0);
+        }
+        held.get_mut(at..end)
+            .ok_or(SpoolError::new())?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn read(&self, stream: Stream, offset: u64, len: usize) -> Cow<'_, [u8]> {
+        let at = usize::try_from(offset).unwrap();
+        let held = self
+            .streams
+            .get(&stream.get())
+            .map_or(&[][..], Vec::as_slice);
+        Cow::Borrowed(held.get(at..at + len).unwrap())
+    }
+}
+
+impl Storage {
+    fn image(&self, len: u64) -> Vec<u8> {
+        let len = usize::try_from(len).unwrap();
+        self.streams
+            .get(&Stream::IMAGE.get())
+            .unwrap()
+            .get(..len)
+            .unwrap()
+            .to_vec()
+    }
+}
+
+/// Runs `job` to its end, `stops` saying how many questions each step answers yes before it
+/// answers no (yes ever after once they run out). Between steps the job is saved and taken up
+/// again; where `replays` says, a step is run twice from the same saved state, as after a crash.
+fn run_in_steps<S: Source>(
+    views: &[View<'_, S>],
+    storage: &mut Storage,
+    stops: &[u32],
+    replays: &[bool],
+) -> (Vec<u8>, usize) {
+    let mut state = Merge::new(views).unwrap().state();
+    let mut taken = 0;
+    loop {
+        let schedule = stops.get(taken).copied();
+        let answers = |yes: u32| {
+            let asked = Cell::new(0u32);
+            move || {
+                asked.set(asked.get() + 1);
+                asked.get() <= yes
+            }
+        };
+        if replays.get(taken).copied().unwrap_or(false) {
+            let mut crashed = Merge::from_state(&state).unwrap();
+            let _ = crashed
+                .step(views, storage, answers(schedule.unwrap_or(u32::MAX)))
+                .unwrap();
+        }
+        let mut job = Merge::from_state(&state).unwrap();
+        assert_eq!(job.state(), state, "a state round-trips");
+        let progress = job
+            .step(views, storage, answers(schedule.unwrap_or(u32::MAX)))
+            .unwrap();
+        taken += 1;
+        state = job.state();
+        if let Progress::Done(len) = progress {
+            // Done stays done.
+            assert_eq!(job.step(views, storage, || false).unwrap(), progress);
+            return (storage.image(len), taken);
+        }
+    }
+}
+
+/// Segments of `inputs` with each input's `deleted` flags as deletions, and the documents that
+/// survive a merge of them.
+fn inputs_with_survivors(
+    inputs: &[(Vec<Doc>, Vec<bool>)],
+) -> (Vec<Vec<u8>>, Vec<DeletedDocs>, Vec<Doc>) {
+    let images: Vec<Vec<u8>> = inputs.iter().map(|(docs, _)| write(docs)).collect();
+    let mut survivors: BTreeMap<Vec<u8>, Doc> = BTreeMap::new();
+    let deletions: Vec<DeletedDocs> = inputs
+        .iter()
+        .map(|(docs, deleted)| {
+            let mut set = DeletedDocs::new();
+            for (docid, doc) in (0u32..).zip(sorted(docs)) {
+                if deleted.get(wide(docid)).copied().unwrap_or(false) {
+                    set.insert(docid);
+                } else {
+                    // Newer inputs come later and replace older live documents.
+                    let _older = survivors.insert(doc.key.clone(), doc);
+                }
+            }
+            set
+        })
+        .collect();
+    (images, deletions, survivors.into_values().collect())
+}
+
+#[test]
+fn merges_stopped_at_every_question_write_what_the_writer_writes() {
+    // Three inputs of a few thousand documents, overlapping keys and a fifth deleted: many
+    // key blocks, dictionary blocks and long lists, so every stage stops many times.
+    let inputs: Vec<(Vec<Doc>, Vec<bool>)> = (0..3u32)
+        .map(|input| {
+            let docs: Vec<Doc> = (0..2500u32)
+                .map(|n| {
+                    let key = n * 3 + input * 1000;
+                    Doc {
+                        key: format!("doc/{key:06}").into_bytes(),
+                        body: (0..(n % 7 + 2))
+                            .map(|w| format!("w{}", (n * 31 + w * 17 + input) % 900))
+                            .collect(),
+                        tags: (0..(n % 3)).map(|t| format!("t{}", (n + t) % 5)).collect(),
+                    }
+                })
+                .collect();
+            let deleted = (0..2500u32).map(|n| (n + input) % 5 == 0).collect();
+            (docs, deleted)
+        })
+        .collect();
+    let (images, deletions, survivors) = inputs_with_survivors(&inputs);
+    let segments: Vec<Segment<&Vec<u8>>> =
+        images.iter().map(|i| Segment::open(i).unwrap()).collect();
+    let views: Vec<View<'_, &Vec<u8>>> = segments
+        .iter()
+        .zip(&deletions)
+        .map(|(s, d)| View::new(s, d))
+        .collect();
+    let expected = write(&survivors);
+    // Every question answered no: a step does one piece of work.
+    let never = vec![0; 100_000];
+    let (image, steps) = run_in_steps(&views, &mut Storage::default(), &never, &[]);
+    assert_eq!(image, expected);
+    assert!(steps > 20, "{steps} steps");
+    // Crashes replayed after every step change nothing either.
+    let (image, _) = run_in_steps(
+        &views,
+        &mut Storage::default(),
+        &never,
+        &vec![true; 100_000],
+    );
+    assert_eq!(image, expected);
+    assert_eq!(merge(&views).unwrap(), expected);
+}
+
+#[test]
+fn merges_refuse_other_inputs_damaged_states_and_full_storage() {
+    let doc = |key: &str| Doc {
+        key: key.as_bytes().to_vec(),
+        body: vec!["x".into(), "y".into()],
+        tags: vec![],
+    };
+    let (a, b) = (write(&[doc("a"), doc("b")]), write(&[doc("c")]));
+    let (a, b) = (Segment::open(&a).unwrap(), Segment::open(&b).unwrap());
+    let none = DeletedDocs::new();
+    let views = [View::new(&a, &none), View::new(&b, &none)];
+    let mut job = Merge::new(&views).unwrap();
+    let mut storage = Storage::default();
+    assert_eq!(
+        job.step(&views[..1], &mut storage, || true),
+        Err(MergeError::InputsChanged)
+    );
+    let swapped = [views[1], views[0]];
+    assert_eq!(
+        job.step(&swapped, &mut storage, || true),
+        Err(MergeError::InputsChanged)
+    );
+    let state = job.state();
+    assert!(matches!(
+        Merge::from_state(&state[..state.len() - 1]),
+        Err(MergeError::BadState(_))
+    ));
+    assert!(matches!(
+        Merge::from_state(b"nope"),
+        Err(MergeError::BadState(_))
+    ));
+    let mut extra = state.clone();
+    extra.push(0);
+    assert!(matches!(
+        Merge::from_state(&extra),
+        Err(MergeError::BadState(_))
+    ));
+    assert_eq!(
+        Merge::new::<&Vec<u8>>(&[]).unwrap_err(),
+        MergeError::NoInputs
+    );
+    let mut full = Storage {
+        room: Some(10),
+        ..Storage::default()
+    };
+    assert_eq!(
+        Merge::from_state(&state)
+            .unwrap()
+            .step(&views, &mut full, || true),
+        Err(MergeError::Build(BuildError::Spool(SpoolError::new())))
+    );
+    assert_eq!(
+        MergeError::InputsChanged.to_string(),
+        "merge inputs changed since the merge started"
+    );
+    assert_eq!(
+        MergeError::Build(BuildError::Spool(SpoolError::new())).to_string(),
+        "merge output: spool storage refused a write"
+    );
+    assert!(matches!(
+        job.step(&views, &mut storage, || true),
+        Ok(Progress::Done(_))
+    ));
 }
 
 proptest! {
@@ -552,34 +788,21 @@ proptest! {
             (docs_strategy(40, 8, 30), proptest::collection::vec(any::<bool>(), 30)),
             1..4,
         ),
+        stops in proptest::collection::vec(0u32..4, 0..40),
+        replays in proptest::collection::vec(any::<bool>(), 0..40),
     ) {
-        let images: Vec<Vec<u8>> = inputs.iter().map(|(docs, _)| write(docs)).collect();
+        let (images, deletions, survivors) = inputs_with_survivors(&inputs);
         let segments: Vec<Segment<&Vec<u8>>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
-        let mut survivors: BTreeMap<Vec<u8>, Doc> = BTreeMap::new();
-        let deletions: Vec<DeletedDocs> = inputs
-            .iter()
-            .map(|(docs, deleted)| {
-                let mut set = DeletedDocs::new();
-                for (docid, doc) in (0u32..).zip(sorted(docs)) {
-                    if deleted.get(wide(docid)).copied().unwrap_or(false) {
-                        set.insert(docid);
-                    } else {
-                        // Newer inputs come later and replace older live documents.
-                        let _older = survivors.insert(doc.key.clone(), doc);
-                    }
-                }
-                set
-            })
-            .collect();
         let views: Vec<View<'_, &Vec<u8>>> = segments
             .iter()
             .zip(&deletions)
             .map(|(s, d)| View::new(s, d))
             .collect();
         let merged = merge(&views).unwrap();
-        let expected: Vec<Doc> = survivors.into_values().collect();
-        prop_assert_eq!(&merged, &write(&expected));
-        assert_reads_back(&merged, &expected);
+        prop_assert_eq!(&merged, &write(&survivors));
+        assert_reads_back(&merged, &survivors);
+        let (stepped, _) = run_in_steps(&views, &mut Storage::default(), &stops, &replays);
+        prop_assert_eq!(stepped, merged);
     }
 
     #[test]

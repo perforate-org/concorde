@@ -156,11 +156,11 @@ mod tests {
     #[test]
     fn keys_equal_and_hash_as_their_bytes() {
         let key = Key::copied(&[4, 5]);
-        assert!(key == *[4u8, 5].as_slice());
-        assert!(key != *[4u8, 6].as_slice());
-        assert!(key != [4u8].as_slice());
-        assert!(key != vec![5u8]);
-        assert!(key != Key::copied(&[4]));
+        assert_eq!(key, *[4u8, 5].as_slice());
+        assert_ne!(key, *[4u8, 6].as_slice());
+        assert_ne!(key, [4u8].as_slice());
+        assert_ne!(key, vec![5u8]);
+        assert_ne!(key, Key::copied(&[4]));
         let (mut by_key, mut by_bytes) = (Fed::default(), Fed::default());
         key.hash(&mut by_key);
         [4u8, 5].as_slice().hash(&mut by_bytes);

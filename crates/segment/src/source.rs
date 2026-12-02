@@ -127,12 +127,12 @@ mod tests {
         let bytes = [1u8, 2, 3, 4];
         let slice: &[u8] = &bytes;
         assert_eq!(read_span(slice, Span::new(1, 2)).unwrap(), &[2, 3][..]);
-        assert_eq!(read_span(slice, Span::new(4, 0)).unwrap(), &[][..]);
+        assert_eq!(read_span(slice, Span::new(4, 0)).unwrap(), &[0u8; 0][..]);
         assert_eq!(
             read_span(slice, Span::new(3, 2)),
             Err(CorruptSegment::Truncated { offset: 3 })
         );
-        assert_eq!(slice.read(3, 2), Cow::Borrowed(&[][..]));
+        assert_eq!(slice.read(3, 2), Cow::Borrowed(&[0u8; 0][..]));
         let owned = bytes.to_vec();
         assert_eq!(read_span(&owned, Span::new(0, 4)).unwrap(), &bytes[..]);
         assert_eq!(Source::size(&&owned), 4);

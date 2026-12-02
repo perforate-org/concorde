@@ -14,7 +14,8 @@
 //! - [`search()`] ranks the live documents of several segments together with BM25 from
 //!   `concorde-rank`, summing statistics over the segments, deleted documents included.
 //! - [`merge()`] writes the live documents of several segments as one, byte for byte the image the
-//!   writer gives for them.
+//!   writer gives for them. [`Merge`] does it a step at a time into a [`Spool`], and saves where
+//!   it stands between steps so a restart takes it up again.
 //!
 //! ```
 //! use concorde_rank::Bm25Params;
@@ -62,9 +63,11 @@
 
 extern crate alloc;
 
-// Layers, each using only those before it: `field`; then `bytes`, `error` and `key`; then `front` and
-// `source`; then `layout` and `postings`; then `read` and `write`; then `search`; then `merge`.
+// Layers, each using only those before it: `field`; then `spool`; then `bytes`, `error` and `key`;
+// then `front` and `source`; then `layout` and `postings`; then `build`; then `read` and `write`;
+// then `search`; then `merge`.
 mod blocks;
+mod build;
 mod bytes;
 mod error;
 mod field;
@@ -75,14 +78,16 @@ mod postings;
 mod read;
 mod search;
 mod source;
+mod spool;
 mod write;
 
 pub use error::{BuildError, CorruptSegment, MergeError};
 pub use field::{Analyzer, DuplicateField, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
 pub use key::Key;
-pub use merge::merge;
+pub use merge::{Merge, Progress, merge};
 pub use postings::{DeletedDocs, Deletions, ListReader};
 pub use read::{FieldStats, Segment, TermPostings};
 pub use search::{Found, View, search};
 pub use source::Source;
+pub use spool::{Spool, SpoolError, Stream};
 pub use write::{Document, SegmentWriter};
