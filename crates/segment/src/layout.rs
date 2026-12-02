@@ -650,9 +650,9 @@ mod tests {
     #[test]
     fn only_lists_longer_than_a_block_store_impacts() {
         let short = draft(1, 128);
-        assert!(Layout::parse(&short).unwrap().impacts().is_empty());
+        assert_eq!(Layout::parse(&short).unwrap().impacts(), b"");
         let long = draft(1, 129);
-        assert!(!Layout::parse(&long).unwrap().impacts().is_empty());
+        assert_ne!(Layout::parse(&long).unwrap().impacts(), b"");
     }
 
     #[test]

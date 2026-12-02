@@ -293,7 +293,7 @@ fn a_floor_keeps_ties_and_skips_blocks_below_it() {
     let (tied, _) = drive_at_least(&weak, &parts, 300, Bounds::Tight, 1);
     assert_eq!(tied, all, "hits scoring the floor are kept");
     let (none, consumed) = drive_at_least(&weak, &parts, 300, Bounds::Tight, 2);
-    assert!(none.is_empty());
+    assert_eq!(none, Vec::new());
     assert_eq!(
         consumed, 0,
         "blocks that cannot reach the floor are skipped"
