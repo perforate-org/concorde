@@ -14,9 +14,8 @@
 //! Integers are little-endian; "varint" is LEB128 and "bytes" a varint length then the bytes.
 //!
 //! - **Term dictionary.** Terms sort by their term key (field number big-endian, then the term's
-//!   bytes) and are packed into blocks of about [`TERM_BLOCK_BYTES`], front-coded in groups of
-//!   [`GROUP`](crate::blocks::groups::GROUP) behind a table of group starts
-//!   ([`crate::blocks::term_block`]); each entry holds its document frequency and the lengths of its
+//!   bytes) and are packed into blocks of about [`TERM_BLOCK_BYTES`], front-coded in restart groups
+//!   behind a table of group starts ([`crate::blocks`]); each entry holds its document frequency and the lengths of its
 //!   posting list and impact table. The term index holds per block its first key (bytes) and the
 //!   offsets of the block, of its first posting list and of its first impact table (varints); a
 //!   term's lists follow its predecessors' in the block.
@@ -24,8 +23,7 @@
 //!   as its field says. A list longer than one block of 128 postings has its `concorde-rank`
 //!   impact table; a shorter one has none and builds it from the norms when read.
 //! - **Documents.** Docids follow key order. Keys are packed [`KEY_BLOCK`] to a block, front-coded
-//!   in groups of [`GROUP`](crate::blocks::groups::GROUP) behind a table of group starts
-//!   ([`crate::blocks::key_block`]); the key index holds per block its first key (bytes) and offset
+//!   in restart groups behind a table of group starts ([`crate::blocks`]); the key index holds per block its first key (bytes) and offset
 //!   (varint). So docid → key is one block read and one group decoded, and key → docid a binary
 //!   search over the index, then over the block's groups, then one group.
 //! - **Lengths.** Per field, each document's analyzed length; norms are the one-byte
