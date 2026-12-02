@@ -31,6 +31,7 @@ use crate::score::Scorer;
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::{Ordering, Reverse};
+use core::ops::ControlFlow;
 
 /// One term of a disjunctive query: its postings and the [`Scorer`] that weighs them.
 #[derive(Debug)]
@@ -223,32 +224,41 @@ pub fn topk_disjunctive_at_least<R: PostingReader, S: Scorer>(
         list.refresh()?;
     }
     sort_by_frontier(lists);
-    loop {
-        let live = lists.partition_point(|list| list.frontier().is_none());
-        let Some(active) = lists.get_mut(live..).filter(|active| !active.is_empty()) else {
-            break;
-        };
-        if let [last] = active {
-            drain(last, &mut heap, k, floor)?;
-            break;
-        }
-        match prune(active, threshold(&heap, k, floor))? {
-            Round::Done => break,
-            Round::Skipped => sort_by_frontier(lists),
-            Round::Evaluate => {
-                let Some(hit) = evaluate(active)? else {
-                    break;
-                };
-                sort_by_frontier(lists);
-                if hit.score >= floor {
-                    admit(&mut heap, k, hit);
-                }
-            }
-        }
-    }
+    while step(lists, &mut heap, k, floor)?.is_continue() {}
     let mut hits: Vec<Hit> = heap.into_iter().map(|Reverse(hit)| hit).collect();
     hits.sort_unstable_by_key(|&hit| Reverse(hit));
     Ok(hits)
+}
+
+/// One round over `lists` (sorted by frontier); breaks once no remaining document can enter the
+/// heap.
+#[inline(always)]
+fn step<R: PostingReader, S: Scorer>(
+    lists: &mut [QueryList<R, S>],
+    heap: &mut BinaryHeap<Reverse<Hit>>,
+    k: usize,
+    floor: u32,
+) -> Result<ControlFlow<()>, CorruptPostings> {
+    let live = lists.partition_point(|list| list.frontier().is_none());
+    let Some(active) = lists.get_mut(live..).filter(|active| !active.is_empty()) else {
+        return Ok(ControlFlow::Break(()));
+    };
+    if let [last] = active {
+        drain(last, heap, k, floor)?;
+        return Ok(ControlFlow::Break(()));
+    }
+    match prune(active, threshold(heap, k, floor))? {
+        Round::Done => return Ok(ControlFlow::Break(())),
+        Round::Skipped => {}
+        Round::Evaluate => {
+            let Some(hit) = evaluate(active)? else {
+                return Ok(ControlFlow::Break(()));
+            };
+            offer(heap, k, floor, hit);
+        }
+    }
+    sort_by_frontier(lists);
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Finishes the query on the one list left: no frontiers to order or sum, so each block is either
@@ -264,35 +274,53 @@ fn drain<R: PostingReader, S: Scorer>(
         let Threshold::Required(required) = threshold(heap, k, floor) else {
             break;
         };
-        if list.frontier_bound() < required {
-            let Some(next) = list.next_block() else {
-                break;
-            };
-            list.skip_to(next)?;
+        if list.frontier_bound() >= required {
+            score_block(list, heap, k, floor)?;
             continue;
         }
-        // Postings past the block that the reader reaches on the way are scored too: scoring a
-        // document never loses one, only skipping does.
-        let block = list.bound.block;
-        while posting_block(list.reader.pos()) == block {
-            let Some(posting) = list.reader.next_step()? else {
-                break;
-            };
-            let score = list.scorer.score(posting);
-            if score >= floor {
-                admit(
-                    heap,
-                    k,
-                    Hit {
-                        score,
-                        docid: posting.docid(),
-                    },
-                );
-            }
-        }
-        list.refresh()?;
+        let Some(next) = list.next_block() else {
+            break;
+        };
+        list.skip_to(next)?;
     }
     Ok(())
+}
+
+/// Scores the postings of the frontier's block and moves the frontier past them. Postings past
+/// the block that the reader reaches on the way are scored too: scoring a document never loses
+/// one, only skipping does.
+#[inline(always)]
+fn score_block<R: PostingReader, S: Scorer>(
+    list: &mut QueryList<R, S>,
+    heap: &mut BinaryHeap<Reverse<Hit>>,
+    k: usize,
+    floor: u32,
+) -> Result<(), CorruptPostings> {
+    let block = list.bound.block;
+    while posting_block(list.reader.pos()) == block {
+        let Some(posting) = list.reader.next_step()? else {
+            break;
+        };
+        let score = list.scorer.score(posting);
+        offer(
+            heap,
+            k,
+            floor,
+            Hit {
+                score,
+                docid: posting.docid(),
+            },
+        );
+    }
+    list.refresh()
+}
+
+/// Keeps `hit` when it reaches the floor and the heap has room or it beats the worst kept hit.
+#[inline(always)]
+fn offer(heap: &mut BinaryHeap<Reverse<Hit>>, k: usize, floor: u32, hit: Hit) {
+    if hit.score >= floor {
+        admit(heap, k, hit);
+    }
 }
 
 /// What a candidate must score to enter the heap.
