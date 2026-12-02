@@ -49,6 +49,8 @@ exclude_re = [
     # Keys share all they can, so first bytes that differ order them as the whole suffixes do;
     # the whole comparison orders those the same.
     'replace match guard next != previous with false in FrontCoded<.a>::next_key',
+    # A docid shifted into the high half leaves the low half clear for the position.
+    'replace \| with \^ in keys_of',
     # `low_seven` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
     'replace \| with \^ in put_varint',
 ]
