@@ -301,11 +301,7 @@ fn drain<R: PostingReader, S: Scorer>(
             let mut required = required;
             list.take_block(&mut block, |hit| {
                 if hit.score >= required {
-                    admit(heap, k, hit);
-                    required = match threshold(heap, k, floor) {
-                        Threshold::Required(required) => required,
-                        Threshold::Unbeatable => u32::MAX,
-                    };
+                    required = admit_raising(heap, k, floor, hit);
                 }
             })?;
             continue;
@@ -316,6 +312,16 @@ fn drain<R: PostingReader, S: Scorer>(
         list.skip_to(next)?;
     }
     Ok(())
+}
+
+/// Keeps `hit`, which meets the heap's requirement, and returns the requirement after it.
+#[inline(always)]
+fn admit_raising(heap: &mut BinaryHeap<Reverse<Hit>>, k: usize, floor: u32, hit: Hit) -> u32 {
+    admit(heap, k, hit);
+    match threshold(heap, k, floor) {
+        Threshold::Required(required) => required,
+        Threshold::Unbeatable => u32::MAX,
+    }
 }
 
 /// Keeps `hit` when it reaches the floor and the heap has room or it beats the worst kept hit.
