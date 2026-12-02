@@ -15,7 +15,6 @@ use crate::read::{FieldStats, Segment, TermPostings};
 use crate::source::Source;
 use alloc::borrow::Cow;
 use alloc::collections::BinaryHeap;
-use alloc::vec;
 use alloc::vec::Vec;
 use concorde_index::{QueryList, topk_disjunctive_at_least};
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, Impacts, Norms};
@@ -197,56 +196,63 @@ fn floor(ranked: &[Ranked], k: usize) -> u32 {
 
 /// The best `k` of `ranked` (best first, then by view and docid) with their keys, ordered by score
 /// and then key. Reads only the keys it returns, and for the score the `k`-th hit has, one more
-/// per segment: within a segment docids follow keys, so equal scores merge segment by segment.
+/// per segment.
 fn with_keys<S: Source>(
     views: &[View<'_, S>],
     ranked: &[Ranked],
     k: usize,
 ) -> Result<Vec<Found>, CorruptSegment> {
-    let key_of = |hit: Ranked| -> Result<Found, CorruptSegment> {
-        let view = views.get(hit.view).ok_or(CorruptSegment::Order)?;
-        let key = view.segment.key(hit.docid)?.ok_or(CorruptSegment::Order)?;
-        Ok(Found {
-            view: hit.view,
-            docid: hit.docid,
-            score: hit.score,
-            key,
-        })
-    };
     let mut found: Vec<Found> = Vec::with_capacity(k.min(ranked.len()));
     for tied in ranked.chunk_by(|a, b| a.score == b.score) {
         let room = k.saturating_sub(found.len());
         if room == 0 {
             break;
         }
-        let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize)>> = BinaryHeap::new();
-        let segments: Vec<&[Ranked]> = tied.chunk_by(|a, b| a.view == b.view).collect();
-        let mut next = vec![0usize; segments.len()];
-        for (at, hits) in segments.iter().enumerate() {
-            if let Some(&hit) = hits.first() {
-                heads.push(Reverse((key_of(hit)?.key, at)));
-            }
-        }
-        for _ in 0..room {
-            let Some(Reverse((key, at))) = heads.pop() else {
-                break;
-            };
-            let hits = segments.get(at).ok_or(CorruptSegment::Order)?;
-            let position = next.get_mut(at).ok_or(CorruptSegment::Order)?;
-            let hit = hits.get(*position).ok_or(CorruptSegment::Order)?;
-            found.push(Found {
-                view: hit.view,
-                docid: hit.docid,
-                score: hit.score,
-                key,
-            });
-            *position = position.saturating_add(1);
-            if let Some(&following) = hits.get(*position) {
-                heads.push(Reverse((key_of(following)?.key, at)));
-            }
-        }
+        merge_tied(views, tied, room, &mut found)?;
     }
     Ok(found)
+}
+
+/// Appends up to `room` of `tied` (one score, ordered by view and docid) to `found` in key order:
+/// within a segment docids follow keys, so the hits merge segment by segment.
+fn merge_tied<S: Source>(
+    views: &[View<'_, S>],
+    tied: &[Ranked],
+    room: usize,
+    found: &mut Vec<Found>,
+) -> Result<(), CorruptSegment> {
+    let segments: Vec<&[Ranked]> = tied.chunk_by(|a, b| a.view == b.view).collect();
+    // Each segment's next hit: its key, the segment, and its position there.
+    let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize, usize)>> = BinaryHeap::new();
+    for (at, hits) in segments.iter().enumerate() {
+        if let Some(&hit) = hits.first() {
+            heads.push(Reverse((key_of(views, hit)?, at, 0)));
+        }
+    }
+    for _ in 0..room {
+        let Some(Reverse((key, at, position))) = heads.pop() else {
+            break;
+        };
+        let hits = segments.get(at).ok_or(CorruptSegment::Order)?;
+        let hit = hits.get(position).ok_or(CorruptSegment::Order)?;
+        found.push(Found {
+            view: hit.view,
+            docid: hit.docid,
+            score: hit.score,
+            key,
+        });
+        let following = position.saturating_add(1);
+        if let Some(&next) = hits.get(following) {
+            heads.push(Reverse((key_of(views, next)?, at, following)));
+        }
+    }
+    Ok(())
+}
+
+/// The key of `hit`.
+fn key_of<S: Source>(views: &[View<'_, S>], hit: Ranked) -> Result<Vec<u8>, CorruptSegment> {
+    let view = views.get(hit.view).ok_or(CorruptSegment::Order)?;
+    view.segment.key(hit.docid)?.ok_or(CorruptSegment::Order)
 }
 
 /// BM25 parameters for a field: without norms, length does not normalize (`b = 0`).
