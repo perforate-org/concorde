@@ -258,7 +258,7 @@ impl<'a, L: Fixed> Cursor<'a, L> {
             .min(self.count);
         let mut slots = out.iter_mut();
         // The frontier, decoded already, goes first.
-        let mut written = if let Some(posting) = self.frontier
+        let written = if let Some(posting) = self.frontier
             && let Some(slot) = slots.next()
         {
             *slot = posting;
@@ -270,29 +270,32 @@ impl<'a, L: Fixed> Cursor<'a, L> {
         };
         // The rest decode with the cursor's state in locals, written back once.
         let want = usize::try_from(end.saturating_sub(self.pos)).unwrap_or(0);
-        let (mut offset, mut prev, mut pos) = (self.offset, self.prev, self.pos);
+        let (mut prev, mut pos, start) = (self.prev, self.pos, self.pos);
         let payload = self.data.get(..self.payload_end).unwrap_or_default();
+        // The undecoded rest of the payload: the fast path checks only that six bytes remain.
+        let mut rest = payload.get(self.offset..).unwrap_or_default();
         for slot in slots.take(want) {
-            let fast = payload
-                .get(offset..)
-                .and_then(<[u8]>::first_chunk::<6>)
+            let fast = rest
+                .first_chunk::<6>()
                 .and_then(|window| decode_in::<L>(window, prev, pos));
             let posting = if let Some((posting, used)) = fast {
-                offset = offset.saturating_add(used);
+                rest = rest.get(used..).unwrap_or_default();
                 posting
             } else {
+                let offset = payload.len().saturating_sub(rest.len());
                 (self.offset, self.prev, self.pos) = (offset, prev, pos);
                 let posting = self.decode_checked()?;
-                offset = self.offset;
+                rest = payload.get(self.offset..).unwrap_or_default();
                 posting
             };
             prev = posting.docid();
             pos = pos.saturating_add(1);
             *slot = posting;
-            written = written.saturating_add(1);
         }
-        (self.offset, self.prev, self.pos) = (offset, prev, pos);
-        Ok(written)
+        let decoded = usize::try_from(pos.saturating_sub(start)).unwrap_or(0);
+        self.offset = payload.len().saturating_sub(rest.len());
+        (self.prev, self.pos) = (prev, pos);
+        Ok(written.saturating_add(decoded))
     }
 
     /// Decodes the posting at the cursor, which the caller has checked exists.
@@ -385,12 +388,11 @@ fn decode_in<L: Fixed>(window: &[u8; 6], prev: u32, pos: u32) -> Option<(Posting
             Err(gap) => (gap, *window.get(used)?, used.checked_add(1)?),
         }
     };
-    let docid = match pos {
-        0 => gap,
-        _ if gap == 0 => return None,
-        _ => prev.checked_add(gap)?,
-    };
-    Some((Posting::new(docid, tf), used))
+    // The first posting's gap is its docid, and `prev` is 0 there; a later gap is never 0.
+    if gap == 0 && pos != 0 {
+        return None;
+    }
+    Some((Posting::new(prev.checked_add(gap)?, tf), used))
 }
 
 /// Defines a reader newtype over [`Cursor`] opened with a list layout, and implements
@@ -474,6 +476,7 @@ posting_reader!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use proptest::prelude::*;
 
     /// Decodes `bytes` posting by posting through both paths, from identical cursors, and checks
