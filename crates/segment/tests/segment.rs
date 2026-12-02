@@ -384,17 +384,13 @@ fn out_of_order_entries_are_errors() {
         },
     ];
     let image = write(&docs);
-    // The second key, front-coded as "shares 2, then `2`", repeats the first.
+    // The second key, front-coded as "shares 2, then `2`", repeats the first. It is the last
+    // key, which opening reads.
     let keys = patched(&image, &[2, 1, b'2'], &[2, 1, b'1']);
-    let segment = Segment::open(&keys).unwrap();
-    assert_eq!(segment.key(1), Err(CorruptSegment::Order));
-    assert_eq!(segment.docid(b"kq2"), Err(CorruptSegment::Order));
+    assert_eq!(Segment::open(&keys).err(), Some(CorruptSegment::Order));
     // A key sharing more than the previous key holds.
     let shared = patched(&image, &[2, 1, b'2'], &[9, 1, b'2']);
-    assert_eq!(
-        Segment::open(&shared).unwrap().key(1),
-        Err(CorruptSegment::Order)
-    );
+    assert_eq!(Segment::open(&shared).err(), Some(CorruptSegment::Order));
     // The same for the second term: field 0's key "\0\0zx2" shares four bytes.
     let terms = patched(&image, &[4, 1, b'2'], &[4, 1, b'1']);
     let segment = Segment::open(&terms).unwrap();

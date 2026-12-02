@@ -3,9 +3,10 @@
 //! The segments of an index are one collection: statistics (document count, total length,
 //! document frequency) are summed over them, counting deleted documents too, so every segment
 //! scores with the same weights and the sum needs no counter updated on every write. Each segment
-//! is then ranked in turn with `concorde-index`'s driver, the `k`-th score found so far as the
-//! floor, and the hits are merged by score and then key: docids follow key order within a
-//! segment, so that is the driver's own tie-break, extended across segments.
+//! is then ranked in turn, largest first, with `concorde-index`'s driver, the `k`-th score found
+//! so far as the floor, and the hits are merged by score and then key: docids follow key order
+//! within a segment, so that is the driver's own tie-break, extended across segments. Keys are
+//! read only for the hits returned.
 
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, LengthNorms};
@@ -13,6 +14,8 @@ use crate::postings::{Deletions, LiveReader};
 use crate::read::{FieldStats, Segment, TermPostings};
 use crate::source::Source;
 use alloc::borrow::Cow;
+use alloc::collections::BinaryHeap;
+use alloc::vec;
 use alloc::vec::Vec;
 use concorde_index::{QueryList, topk_disjunctive_at_least};
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, Impacts, Norms};
@@ -144,32 +147,104 @@ pub fn search<S: Source>(
             })
         })
         .collect();
-    let mut found: Vec<Found> = Vec::new();
-    for (at, (view, postings)) in views.iter().zip(&found_terms).enumerate() {
-        let floor = found
-            .len()
-            .checked_sub(k)
-            .and_then(|_| found.last())
-            .map_or(0, Found::score);
-        let hits = query.rank(view, postings, k, floor)?;
-        for hit in hits {
-            let key = view
-                .segment
-                .key(hit.docid())?
-                .ok_or(CorruptSegment::Order)?;
+    let mut ranked: Vec<Ranked> = Vec::new();
+    // Largest segments first: they raise the floor soonest, so smaller ones prune more.
+    let mut order: Vec<usize> = (0..views.len()).collect();
+    order.sort_by_key(|&at| {
+        (
+            Reverse(views.get(at).map_or(0, |view| view.segment.doc_count())),
+            at,
+        )
+    });
+    for at in order {
+        let (Some(view), Some(postings)) = (views.get(at), found_terms.get(at)) else {
+            continue;
+        };
+        trim(&mut ranked, k);
+        let hits = query.rank(view, postings, k, floor(&ranked, k))?;
+        ranked.extend(hits.into_iter().map(|hit| Ranked {
+            score: hit.score(),
+            view: at,
+            docid: hit.docid(),
+        }));
+    }
+    trim(&mut ranked, k);
+    with_keys(views, &ranked, k)
+}
+
+/// A hit before its key is read.
+#[derive(Clone, Copy, Debug)]
+struct Ranked {
+    score: u32,
+    view: usize,
+    docid: u32,
+}
+
+/// Orders `ranked` best first, then by view and docid, and drops the hits below its `k`-th score.
+fn trim(ranked: &mut Vec<Ranked>, k: usize) {
+    ranked.sort_unstable_by_key(|hit| (Reverse(hit.score), hit.view, hit.docid));
+    let kth = floor(ranked, k);
+    ranked.retain(|hit| hit.score >= kth);
+}
+
+/// The `k`-th best score of `ranked` (ordered by [`trim`]), or 0 while it holds fewer: the score a
+/// later segment's hits must reach.
+fn floor(ranked: &[Ranked], k: usize) -> u32 {
+    k.checked_sub(1)
+        .and_then(|at| ranked.get(at))
+        .map_or(0, |hit| hit.score)
+}
+
+/// The best `k` of `ranked` (best first, then by view and docid) with their keys, ordered by score
+/// and then key. Reads only the keys it returns, and for the score the `k`-th hit has, one more
+/// per segment: within a segment docids follow keys, so equal scores merge segment by segment.
+fn with_keys<S: Source>(
+    views: &[View<'_, S>],
+    ranked: &[Ranked],
+    k: usize,
+) -> Result<Vec<Found>, CorruptSegment> {
+    let key_of = |hit: Ranked| -> Result<Found, CorruptSegment> {
+        let view = views.get(hit.view).ok_or(CorruptSegment::Order)?;
+        let key = view.segment.key(hit.docid)?.ok_or(CorruptSegment::Order)?;
+        Ok(Found {
+            view: hit.view,
+            docid: hit.docid,
+            score: hit.score,
+            key,
+        })
+    };
+    let mut found: Vec<Found> = Vec::with_capacity(k.min(ranked.len()));
+    for tied in ranked.chunk_by(|a, b| a.score == b.score) {
+        let room = k.saturating_sub(found.len());
+        if room == 0 {
+            break;
+        }
+        let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize)>> = BinaryHeap::new();
+        let segments: Vec<&[Ranked]> = tied.chunk_by(|a, b| a.view == b.view).collect();
+        let mut next = vec![0usize; segments.len()];
+        for (at, hits) in segments.iter().enumerate() {
+            if let Some(&hit) = hits.first() {
+                heads.push(Reverse((key_of(hit)?.key, at)));
+            }
+        }
+        for _ in 0..room {
+            let Some(Reverse((key, at))) = heads.pop() else {
+                break;
+            };
+            let hits = segments.get(at).ok_or(CorruptSegment::Order)?;
+            let position = next.get_mut(at).ok_or(CorruptSegment::Order)?;
+            let hit = hits.get(*position).ok_or(CorruptSegment::Order)?;
             found.push(Found {
-                view: at,
-                docid: hit.docid(),
-                score: hit.score(),
+                view: hit.view,
+                docid: hit.docid,
+                score: hit.score,
                 key,
             });
+            *position = position.saturating_add(1);
+            if let Some(&following) = hits.get(*position) {
+                heads.push(Reverse((key_of(following)?.key, at)));
+            }
         }
-        found.sort_by(|a, b| {
-            Reverse(a.score)
-                .cmp(&Reverse(b.score))
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        found.truncate(k);
     }
     Ok(found)
 }

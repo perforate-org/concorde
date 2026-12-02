@@ -51,7 +51,6 @@ impl<'a> Cursor<'a> {
     }
 
     /// Where the next read starts.
-    #[cfg(any(test, kani))]
     pub(crate) const fn offset(&self) -> usize {
         self.at
     }

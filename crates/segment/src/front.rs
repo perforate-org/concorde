@@ -19,10 +19,10 @@ fn shared_prefix(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// Decodes the keys of one block in order, checking that the first is the one the block's index
-/// entry names and that each later one is greater than the one before it.
+/// entry names (when it names one) and that each later one is greater than the one before it.
 #[derive(Debug)]
 pub(crate) struct FrontCoded<'a> {
-    first: &'a [u8],
+    first: Option<&'a [u8]>,
     key: Vec<u8>,
     decoded: usize,
 }
@@ -31,7 +31,16 @@ impl<'a> FrontCoded<'a> {
     /// A decoder for a block whose index entry names `first` as its first key.
     pub(crate) const fn new(first: &'a [u8]) -> Self {
         Self {
-            first,
+            first: Some(first),
+            key: Vec::new(),
+            decoded: 0,
+        }
+    }
+
+    /// A decoder starting mid-block at a key written whole, which no index entry names.
+    pub(crate) const fn restart() -> Self {
+        Self {
+            first: None,
             key: Vec::new(),
             decoded: 0,
         }
@@ -49,7 +58,7 @@ impl<'a> FrontCoded<'a> {
         // What the previous key has after the shared part; the first key starts from nothing.
         let replaced = self.key.get(shared..).ok_or(CorruptSegment::Order)?;
         let ordered = if self.decoded == 0 {
-            suffix == self.first
+            self.first.is_none_or(|first| suffix == first)
         } else {
             suffix > replaced
         };
