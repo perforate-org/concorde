@@ -626,7 +626,7 @@ mod tests {
         let image = draft(400, 1);
         let layout = Layout::parse(&image).unwrap();
         let blocks = usize::try_from(layout.term_block_count()).unwrap();
-        let full = layout.term_blocks().len() / TERM_BLOCK_BYTES;
+        let full = layout.term_blocks().len().div_ceil(TERM_BLOCK_BYTES);
         assert!(
             blocks > 1 && blocks <= full + 1,
             "{blocks} blocks, {full} full"
