@@ -268,14 +268,30 @@ impl<'a, L: Fixed> Cursor<'a, L> {
         } else {
             0
         };
-        for slot in slots {
-            if self.pos >= end {
-                break;
-            }
-            *slot = self.decode()?;
-            self.pos = self.pos.saturating_add(1);
+        // The rest decode with the cursor's state in locals, written back once.
+        let want = usize::try_from(end.saturating_sub(self.pos)).unwrap_or(0);
+        let (mut offset, mut prev, mut pos) = (self.offset, self.prev, self.pos);
+        let payload = self.data.get(..self.payload_end).unwrap_or_default();
+        for slot in slots.take(want) {
+            let fast = payload
+                .get(offset..)
+                .and_then(<[u8]>::first_chunk::<6>)
+                .and_then(|window| decode_in::<L>(window, prev, pos));
+            let posting = if let Some((posting, used)) = fast {
+                offset = offset.saturating_add(used);
+                posting
+            } else {
+                (self.offset, self.prev, self.pos) = (offset, prev, pos);
+                let posting = self.decode_checked()?;
+                offset = self.offset;
+                posting
+            };
+            prev = posting.docid();
+            pos = pos.saturating_add(1);
+            *slot = posting;
             written = written.saturating_add(1);
         }
+        (self.offset, self.prev, self.pos) = (offset, prev, pos);
         Ok(written)
     }
 
@@ -295,23 +311,10 @@ impl<'a, L: Fixed> Cursor<'a, L> {
             .data
             .get(self.offset..self.payload_end)?
             .first_chunk::<6>()?;
-        let (value, mut used) = leb128_in(window, L::LAYOUT.varint_top())?;
-        let (gap, tf) = match L::LAYOUT.split(value)? {
-            Ok(folded) => folded,
-            Err(gap) => {
-                let tf = *window.get(used)?;
-                used = used.checked_add(1)?;
-                (gap, tf)
-            }
-        };
-        let docid = match self.pos {
-            0 => gap,
-            _ if gap == 0 => return None,
-            _ => self.prev.checked_add(gap)?,
-        };
+        let (posting, used) = decode_in::<L>(window, self.prev, self.pos)?;
         self.offset = self.offset.checked_add(used)?;
-        self.prev = docid;
-        Some(Posting::new(docid, tf))
+        self.prev = posting.docid();
+        Some(posting)
     }
 
     /// Decodes the posting at the cursor with every read checked, reporting the first fault.
@@ -364,6 +367,30 @@ impl<'a, L: Fixed> Cursor<'a, L> {
         }
         Ok(())
     }
+}
+
+/// The posting held whole, and well formed, in `window`, the six bytes at a cursor whose last
+/// docid is `prev` and which has consumed `pos` postings, with the bytes it takes; `None` for
+/// every other case, errors included.
+#[inline(always)]
+fn decode_in<L: Fixed>(window: &[u8; 6], prev: u32, pos: u32) -> Option<(Posting, usize)> {
+    let [first, second, ..] = *window;
+    // Most gaps of a dense list fit one byte: decoded in 32 bits, without the general varint.
+    let (gap, tf, used) = if first & 0x80 == 0 {
+        L::LAYOUT.split_byte(first, second)
+    } else {
+        let (value, used) = leb128_in(window, L::LAYOUT.varint_top())?;
+        match L::LAYOUT.split(value)? {
+            Ok((gap, tf)) => (gap, tf, used),
+            Err(gap) => (gap, *window.get(used)?, used.checked_add(1)?),
+        }
+    };
+    let docid = match pos {
+        0 => gap,
+        _ if gap == 0 => return None,
+        _ => prev.checked_add(gap)?,
+    };
+    Some((Posting::new(docid, tf), used))
 }
 
 /// Defines a reader newtype over [`Cursor`] opened with a list layout, and implements

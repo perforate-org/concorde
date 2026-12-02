@@ -122,17 +122,24 @@ pub struct Bm25 {
     length_factors: [u32; 256],
 }
 
+/// A query term's BM25 weight, `idf · (k1 + 1)`, from [`Bm25::weight`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermWeight(u32);
+
 impl Bm25 {
     /// BM25 with `params` over a field with statistics `stats`.
     #[must_use]
     pub fn new(params: Bm25Params, stats: CollectionStats) -> Self {
         let avg_len = average_len(stats);
+        let line = Line::new(params, avg_len);
         Self {
             k1: params.k1,
             docs: stats.docs(),
             length_factors: core::array::from_fn(|byte| {
                 let norm = u8::try_from(byte).map_or(FieldNorm::LONGEST, FieldNorm::from_byte);
-                length_factor(params, avg_len, norm)
+                line.as_ref()
+                    .and_then(|line| line.at(norm.len()))
+                    .unwrap_or_else(|| length_factor(params, avg_len, norm))
             }),
         }
     }
@@ -141,13 +148,32 @@ impl Bm25 {
     /// and block bounds from the term's `impacts`.
     #[must_use]
     pub fn term<'a>(&'a self, df: u64, norms: Norms<'a>, impacts: Impacts<'a>) -> Bm25Term<'a> {
+        self.scorer(self.weight(df), norms, impacts)
+    }
+
+    /// The weight of a term that `df` documents contain: what [`Self::scorer`] needs of `df`.
+    /// A query over several segments computes it once per term.
+    #[must_use]
+    pub fn weight(&self, df: u64) -> TermWeight {
         let weight = u64::from(self.k1.0)
             .saturating_add(u64::from(THOUSAND))
             .saturating_mul(self.idf(df))
             .checked_div(u64::from(THOUSAND))
             .unwrap_or(0);
+        TermWeight(u32::try_from(weight).unwrap_or(u32::MAX))
+    }
+
+    /// The scorer of a term of `weight`, reading document norms from `norms` and block bounds
+    /// from the term's `impacts`.
+    #[must_use]
+    pub const fn scorer<'a>(
+        &'a self,
+        weight: TermWeight,
+        norms: Norms<'a>,
+        impacts: Impacts<'a>,
+    ) -> Bm25Term<'a> {
         Bm25Term {
-            weight: u32::try_from(weight).unwrap_or(u32::MAX),
+            weight: weight.0,
             length_factors: &self.length_factors,
             norms,
             impacts,
@@ -182,7 +208,8 @@ fn average_len(stats: CollectionStats) -> u128 {
 /// `k1 · (1 − b + b · dl / avgdl)` for documents of `norm`, fixed point, saturating.
 ///
 /// With `k1` and `b` in thousandths and `avgdl` fixed point, this is
-/// `k1 · ((1000 − b) · avgdl + b · dl · SCALE) · SCALE / (1000² · avgdl)`.
+/// `k1 · ((1000 − b) · avgdl + b · dl · SCALE) · SCALE / (1000² · avgdl)`, in 128 bits:
+/// [`Line`] computes the table in 64 and falls back here only where that overflows.
 fn length_factor(params: Bm25Params, avg_len: u128, norm: FieldNorm) -> u32 {
     let b = u128::from(params.b.0);
     let kept = u128::from(THOUSAND)
@@ -191,16 +218,71 @@ fn length_factor(params: Bm25Params, avg_len: u128, norm: FieldNorm) -> u32 {
     let scaled = b
         .saturating_mul(u128::from(norm.len()))
         .saturating_mul(u128::from(SCORE_SCALE));
-    let factor = u128::from(params.k1.0)
+    let numerator = u128::from(params.k1.0)
         .saturating_mul(kept.saturating_add(scaled))
-        .saturating_mul(u128::from(SCORE_SCALE))
-        .checked_div(
-            u128::from(THOUSAND)
-                .saturating_mul(u128::from(THOUSAND))
-                .saturating_mul(avg_len),
-        )
-        .unwrap_or(0);
-    u32::try_from(factor).unwrap_or(u32::MAX)
+        .saturating_mul(u128::from(SCORE_SCALE));
+    let denominator = u128::from(THOUSAND)
+        .saturating_mul(u128::from(THOUSAND))
+        .saturating_mul(avg_len);
+    u32::try_from(numerator.checked_div(denominator).unwrap_or(0)).unwrap_or(u32::MAX)
+}
+
+/// [`length_factor`] as `(A + B · dl) / D` with both terms divided by `D` once, so that each
+/// norm costs 64-bit arithmetic: `⌊(A + B·dl) / D⌋ = A/D + (B/D)·dl + ⌊(A%D + (B%D)·dl) / D⌋`.
+/// A 128-bit division is a long software routine in wasm, and the table has 256 entries.
+struct Line {
+    whole: u64,
+    whole_rest: u64,
+    slope: u64,
+    slope_rest: u64,
+    divisor: u64,
+}
+
+impl Line {
+    /// `A = k1 · (1000 − b) · avgdl · SCALE`, `B = k1 · b · SCALE²` and `D = 1000² · avgdl`, or
+    /// `None` when a quotient or the divisor does not fit 64 bits.
+    fn new(params: Bm25Params, avg_len: u128) -> Option<Self> {
+        let k1 = u128::from(params.k1.0).saturating_mul(u128::from(SCORE_SCALE));
+        let b = u128::from(params.b.0);
+        let constant = u128::from(THOUSAND)
+            .saturating_sub(b)
+            .saturating_mul(avg_len)
+            .saturating_mul(k1);
+        let per_len = b.saturating_mul(u128::from(SCORE_SCALE)).saturating_mul(k1);
+        let divisor = u128::from(THOUSAND)
+            .saturating_mul(u128::from(THOUSAND))
+            .saturating_mul(avg_len);
+        let split = |value: u128| {
+            let quotient = u64::try_from(value.checked_div(divisor)?).ok()?;
+            let rest = u64::try_from(value.checked_rem(divisor)?).ok()?;
+            Some((quotient, rest))
+        };
+        let (whole, whole_rest) = split(constant)?;
+        let (slope, slope_rest) = split(per_len)?;
+        Some(Self {
+            whole,
+            whole_rest,
+            slope,
+            slope_rest,
+            divisor: u64::try_from(divisor).ok()?,
+        })
+    }
+
+    /// The factor for documents of `len`, or `None` when an intermediate overflows 64 bits
+    /// (the caller then computes it in 128).
+    fn at(&self, len: u32) -> Option<u32> {
+        let len = u64::from(len);
+        let whole = self.slope.checked_mul(len)?.checked_add(self.whole)?;
+        if whole > u64::from(u32::MAX) {
+            return Some(u32::MAX);
+        }
+        let rest = self
+            .slope_rest
+            .checked_mul(len)?
+            .checked_add(self.whole_rest)?;
+        let factor = whole.checked_add(rest.checked_div(self.divisor)?)?;
+        Some(u32::try_from(factor).unwrap_or(u32::MAX))
+    }
 }
 
 /// `log2(x)`, fixed point and rounded down; 0 for `x = 0`.
@@ -278,6 +360,57 @@ impl Scorer for Bm25Term<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first norm whose fast factor differs from [`length_factor`].
+    fn line_mismatch(params: Bm25Params, avg_len: u128) -> Option<FieldNorm> {
+        let line = Line::new(params, avg_len)?;
+        (0..=u8::MAX).map(FieldNorm::from_byte).find(|&norm| {
+            line.at(norm.len())
+                .is_some_and(|fast| fast != length_factor(params, avg_len, norm))
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_line_matches_on_any_statistics(
+            k1 in 0..5000u32,
+            b in 0..=1000u32,
+            avg_len in 1..(1u128 << 40),
+        ) {
+            let params = Bm25Params::new(K1(k1), B(b));
+            proptest::prop_assert_eq!(line_mismatch(params, avg_len), None);
+        }
+    }
+
+    #[test]
+    fn the_line_matches_the_direct_length_factor() {
+        let avg_lens = [
+            1,
+            2,
+            3,
+            1 << 16,
+            100 << 16,
+            (3 << 16) + 12_345,
+            1 << 40,
+            u128::from(u64::MAX),
+        ];
+        for (k1, b) in [(0, 0), (1200, 750), (2000, 1000), (u32::MAX, 1000), (1, 1)] {
+            let params = Bm25Params::new(K1(k1), B(b));
+            for avg_len in avg_lens {
+                assert_eq!(
+                    line_mismatch(params, avg_len),
+                    None,
+                    "k1 {k1} b {b} avg {avg_len}"
+                );
+            }
+        }
+        // Typical statistics fall back to 128 bits only for a few lengths near saturation.
+        let line = Line::new(Bm25Params::default(), 100 << FRACTION_BITS);
+        let fast = (0..=u8::MAX)
+            .filter_map(|byte| line.as_ref()?.at(FieldNorm::from_byte(byte).len()))
+            .count();
+        assert!(fast >= 248, "{fast}");
+    }
 
     #[test]
     fn log2_is_exact_on_powers_and_rounds_down_between() {

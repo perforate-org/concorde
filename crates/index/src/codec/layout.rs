@@ -21,11 +21,6 @@ pub(super) fn write_leb128(out: &mut Vec<u8>, mut value: u64) {
 /// five bytes or its fifth byte exceeds `top`, cases [`read_leb128`] reports.
 #[inline(always)]
 pub(super) fn leb128_in(window: &[u8; 6], top: u8) -> Option<(u64, usize)> {
-    // Most gaps of a dense list fit one byte.
-    let [first, ..] = *window;
-    if first & 0x80 == 0 {
-        return Some((u64::from(first), 1));
-    }
     let mut value = 0u64;
     for (shift, (len, &byte)) in [0u32, 7, 14, 21, 28].into_iter().zip((1..).zip(window)) {
         // The fifth byte carries the top bits and ends the varint.
@@ -101,6 +96,16 @@ impl Layout {
                     out.push(tf);
                 }
             }
+        }
+    }
+
+    /// Splits a posting whose varint is the one byte `byte` (below 0x80) into its gap, its tf
+    /// (`next`, the byte after, when it is not folded in) and the bytes it takes.
+    pub(super) fn split_byte(self, byte: u8, next: u8) -> (u32, u8, usize) {
+        match self {
+            Self::DocidsOnly => (u32::from(byte), 1, 1),
+            Self::WithTf if byte & 1 == 1 => (u32::from(byte >> 1), 1, 1),
+            Self::WithTf => (u32::from(byte >> 1), next, 2),
         }
     }
 

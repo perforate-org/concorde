@@ -14,11 +14,15 @@
 
 use super::front::put_front_coded;
 use super::groups::{Groups, OFFSET_BYTES, put_offset, starts_group};
-use crate::bytes::{Cursor, put_len};
+use crate::bytes::{Cursor, compare, put_len};
 use crate::error::{BuildError, CorruptSegment};
 use crate::source::Span;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+
+/// Terms per restart group: the most a lookup decodes. A query looks up a few terms, so groups
+/// favour a small dictionary.
+pub(crate) const TERM_GROUP: usize = 16;
 
 /// Bytes of a group record: the entry offset, then the two list offsets.
 const RECORD_BYTES: usize = OFFSET_BYTES + 16;
@@ -146,7 +150,7 @@ impl TermBlockWriter {
         postings_len: usize,
         impacts_len: usize,
     ) -> Result<(), BuildError> {
-        if starts_group(self.count) {
+        if starts_group::<TERM_GROUP>(self.count) {
             put_offset(&mut self.table, self.entries.len())?;
             self.table
                 .extend_from_slice(&len_u64(self.offsets.postings).to_le_bytes());
@@ -183,7 +187,7 @@ fn len_u64(len: usize) -> u64 {
 /// A dictionary block as read.
 #[derive(Debug)]
 pub(crate) struct TermGroups<'a> {
-    groups: Groups<'a>,
+    groups: Groups<'a, TERM_GROUP>,
     base: ListBase,
 }
 
@@ -220,7 +224,7 @@ impl<'a> TermGroups<'a> {
             .transpose()?
             .unwrap_or_default();
         for _ in self.groups.range(group) {
-            let order = keys.next_key(&mut cursor)?.cmp(key);
+            let order = compare(keys.next_key(&mut cursor)?, key);
             let lists = offsets.entry(&mut cursor, self.base)?;
             match order {
                 Ordering::Less => {}
@@ -259,7 +263,6 @@ impl<'a> TermGroups<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::groups::GROUP;
 
     /// A block of `count` terms, term `n` with document frequency `n`, lists `n` and `2n` long,
     /// and a base over sections long enough for them.
@@ -287,7 +290,7 @@ mod tests {
 
     #[test]
     fn groups_find_entries_and_their_lists() {
-        for count in [1, GROUP, GROUP.saturating_add(1), 100] {
+        for count in [1, TERM_GROUP, TERM_GROUP.saturating_add(1), 100] {
             let (keys, bytes, base) = block(count);
             let groups = TermGroups::new(&bytes, &keys[0], base).unwrap();
             let mut postings = 0usize;
@@ -320,7 +323,7 @@ mod tests {
 
     #[test]
     fn a_misplaced_group_start_is_an_error() {
-        let (keys, mut bytes, base) = block(GROUP.saturating_add(1));
+        let (keys, mut bytes, base) = block(TERM_GROUP.saturating_add(1));
         // The one record's postings offset, moved on: after the count byte and the entry offset.
         bytes[5] = bytes[5].wrapping_add(1);
         let groups = TermGroups::new(&bytes, &keys[0], base).unwrap();

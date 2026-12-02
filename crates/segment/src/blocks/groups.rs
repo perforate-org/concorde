@@ -1,24 +1,21 @@
 //! Restart groups, shared by key blocks and dictionary blocks: a block's entries are front-coded
-//! in groups of [`GROUP`], each group starting with a whole key, behind a table with one fixed-size
+//! in groups of `SIZE` (a block format's choice), each group starting with a whole key, behind a table with one fixed-size
 //! record per group after the first. A record starts with the group's offset into the entries
 //! (`u32`); the block's own format may add fields after it. A lookup binary-searches the groups'
 //! first keys and decodes one group instead of the block from its start.
 
 use super::front::FrontCoded;
-use crate::bytes::Cursor;
+use crate::bytes::{Cursor, compare};
 use crate::error::{BuildError, CorruptSegment};
 use alloc::vec::Vec;
 use core::ops::Range;
-
-/// Entries per group: the most a lookup decodes.
-pub(crate) const GROUP: usize = 16;
 
 /// Bytes of a record's entry offset.
 pub(crate) const OFFSET_BYTES: usize = 4;
 
 /// Whether the entry after the first `written` starts a new group (after the first).
-pub(crate) const fn starts_group(written: usize) -> bool {
-    written > 0 && written.is_multiple_of(GROUP)
+pub(crate) const fn starts_group<const SIZE: usize>(written: usize) -> bool {
+    written > 0 && written.is_multiple_of(SIZE)
 }
 
 /// Appends a record's entry offset.
@@ -33,16 +30,26 @@ pub(crate) fn put_offset(table: &mut Vec<u8>, entries: usize) -> Result<(), Buil
 }
 
 /// The group holding entry `index`, and the entry's position in it.
-pub(crate) const fn locate(index: usize) -> (usize, usize) {
-    match (index.checked_div(GROUP), index.checked_rem(GROUP)) {
+pub(crate) const fn locate<const SIZE: usize>(index: usize) -> (usize, usize) {
+    match (index.checked_div(SIZE), index.checked_rem(SIZE)) {
         (Some(group), Some(within)) => (group, within),
         _ => (0, 0),
     }
 }
 
+/// Where a sought key lies after a group whose keys are all smaller, from [`Groups::past`].
+pub(crate) enum Past {
+    /// Before the next group: the block does not hold it.
+    Gap,
+    /// In the next group, whose entries follow on.
+    Next,
+    /// In this group, further on.
+    Jump(usize),
+}
+
 /// A block's groups as read: `count` entries, the first of which is `first`.
 #[derive(Debug)]
-pub(crate) struct Groups<'a> {
+pub(crate) struct Groups<'a, const SIZE: usize> {
     first: &'a [u8],
     count: usize,
     table: &'a [u8],
@@ -50,7 +57,7 @@ pub(crate) struct Groups<'a> {
     entries: &'a [u8],
 }
 
-impl<'a> Groups<'a> {
+impl<'a, const SIZE: usize> Groups<'a, SIZE> {
     /// Splits `bytes` into the table, `record` bytes per group after the first, and the entries.
     ///
     /// # Errors
@@ -63,7 +70,7 @@ impl<'a> Groups<'a> {
         record: usize,
     ) -> Result<Self, CorruptSegment> {
         let len = count
-            .div_ceil(GROUP)
+            .div_ceil(SIZE)
             .saturating_sub(1)
             .saturating_mul(record);
         let (table, entries) = bytes
@@ -85,8 +92,8 @@ impl<'a> Groups<'a> {
 
     /// The entries of `group`.
     pub(crate) fn range(&self, group: usize) -> Range<usize> {
-        let start = group.saturating_mul(GROUP);
-        start..self.count.min(start.saturating_add(GROUP))
+        let start = group.saturating_mul(SIZE);
+        start..self.count.min(start.saturating_add(SIZE))
     }
 
     /// The last group whose first key is at most `key` (the first group when none is).
@@ -95,10 +102,10 @@ impl<'a> Groups<'a> {
     ///
     /// [`CorruptSegment`] when a group's first key cannot be read.
     pub(crate) fn search(&self, key: &[u8]) -> Result<usize, CorruptSegment> {
-        let (mut low, mut high) = (0, self.count.div_ceil(GROUP));
+        let (mut low, mut high) = (0, self.count.div_ceil(SIZE));
         while high.saturating_sub(low) > 1 {
             let middle = low.saturating_add(high.saturating_sub(low).checked_div(2).unwrap_or(0));
-            if self.first_of(middle)? <= key {
+            if compare(self.first_of(middle)?, key).is_le() {
                 low = middle;
             } else {
                 high = middle;
@@ -107,18 +114,22 @@ impl<'a> Groups<'a> {
         Ok(low)
     }
 
-    /// Whether `key` sorts before the first key of the group after `group` (always, for the
-    /// last group): a key at or after `group`'s first lies in `group`.
+    /// Where `key` lies for a walk that decoded every key of `group` and found them all smaller.
     ///
     /// # Errors
     ///
-    /// [`CorruptSegment`] when that first key cannot be read.
-    pub(crate) fn before_next(&self, group: usize, key: &[u8]) -> Result<bool, CorruptSegment> {
+    /// [`CorruptSegment`] when a group's first key cannot be read.
+    pub(crate) fn past(&self, group: usize, key: &[u8]) -> Result<Past, CorruptSegment> {
+        let groups = self.count.div_ceil(SIZE);
         let next = group.saturating_add(1);
-        if next >= self.count.div_ceil(GROUP) {
-            return Ok(true);
+        if next >= groups || compare(self.first_of(next)?, key).is_gt() {
+            return Ok(Past::Gap);
         }
-        Ok(key < self.first_of(next)?)
+        let after = next.saturating_add(1);
+        if after < groups && compare(self.first_of(after)?, key).is_le() {
+            return Ok(Past::Jump(self.search(key)?));
+        }
+        Ok(Past::Next)
     }
 
     /// A reader at the start of `group` with its decoder, and the rest of its record (empty for
@@ -153,10 +164,10 @@ impl<'a> Groups<'a> {
         index: usize,
         cursor: &Cursor<'_>,
     ) -> Result<Option<Cursor<'a>>, CorruptSegment> {
-        if !starts_group(index) {
+        if !starts_group::<SIZE>(index) {
             return Ok(None);
         }
-        let (group, _) = locate(index);
+        let (group, _) = locate::<SIZE>(index);
         let Some(mut record) = self.record(group)? else {
             return Ok(None);
         };

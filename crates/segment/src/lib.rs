@@ -62,12 +62,13 @@
 
 extern crate alloc;
 
-// Layers, each using only those before it: `field`; then `bytes` and `error`; then `front` and
+// Layers, each using only those before it: `field`; then `bytes`, `error` and `key`; then `front` and
 // `source`; then `layout` and `postings`; then `read` and `write`; then `search`; then `merge`.
 mod blocks;
 mod bytes;
 mod error;
 mod field;
+mod key;
 mod layout;
 mod merge;
 mod postings;
@@ -78,6 +79,7 @@ mod write;
 
 pub use error::{BuildError, CorruptSegment, MergeError};
 pub use field::{Analyzer, DuplicateField, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
+pub use key::Key;
 pub use merge::merge;
 pub use postings::{DeletedDocs, Deletions, ListReader};
 pub use read::{FieldStats, Segment, TermPostings};

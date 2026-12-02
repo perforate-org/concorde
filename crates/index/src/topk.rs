@@ -130,11 +130,15 @@ impl<R: PostingReader, S: Scorer> QueryList<R, S> {
         self.bound.bound
     }
 
-    /// Consumes the frontier's block, decoded in one go, and hands each posting's hit to `each`.
+    /// Consumes the frontier's block, decoded in one go into `block`, and hands each posting's hit
+    /// to `each`.
     #[inline(always)]
-    fn take_block(&mut self, mut each: impl FnMut(Hit)) -> Result<(), CorruptPostings> {
-        let mut block = [Posting::new(0, 0); BLOCK_POSTINGS];
-        let read = self.reader.next_block(&mut block)?;
+    fn take_block(
+        &mut self,
+        block: &mut [Posting; BLOCK_POSTINGS],
+        mut each: impl FnMut(Hit),
+    ) -> Result<(), CorruptPostings> {
+        let read = self.reader.next_block(block)?;
         for &posting in block.iter().take(read) {
             each(Hit {
                 score: self.scorer.score(posting),
@@ -285,12 +289,19 @@ fn drain<R: PostingReader, S: Scorer>(
     k: usize,
     floor: u32,
 ) -> Result<(), CorruptPostings> {
+    // One buffer for every block: clearing a fresh one per block measured about 4% of a
+    // one-term query in wasm.
+    let mut block = [Posting::new(0, 0); BLOCK_POSTINGS];
     while list.frontier().is_some() {
         let Threshold::Required(required) = threshold(heap, k, floor) else {
             break;
         };
         if list.frontier_bound() >= required {
-            list.take_block(|hit| offer(heap, k, floor, hit))?;
+            // The requirement only rises as hits enter, so it is recomputed only then.
+            let mut required = required;
+            list.take_block(&mut block, |hit| {
+                admit_above(heap, k, floor, &mut required, hit);
+            })?;
             continue;
         }
         let Some(next) = list.next_block() else {
@@ -299,6 +310,26 @@ fn drain<R: PostingReader, S: Scorer>(
         list.skip_to(next)?;
     }
     Ok(())
+}
+
+/// Keeps `hit` when it scores at least `required`, the heap's requirement, and then raises
+/// `required` to the heap's new one.
+#[inline(always)]
+fn admit_above(
+    heap: &mut BinaryHeap<Reverse<Hit>>,
+    k: usize,
+    floor: u32,
+    required: &mut u32,
+    hit: Hit,
+) {
+    if hit.score < *required {
+        return;
+    }
+    admit(heap, k, hit);
+    *required = match threshold(heap, k, floor) {
+        Threshold::Required(required) => required,
+        Threshold::Unbeatable => u32::MAX,
+    };
 }
 
 /// Keeps `hit` when it reaches the floor and the heap has room or it beats the worst kept hit.

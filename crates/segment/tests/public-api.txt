@@ -120,6 +120,33 @@ pub const fn concorde_segment::Found::docid(&self) -> u32
 pub fn concorde_segment::Found::key(&self) -> &[u8]
 pub const fn concorde_segment::Found::score(&self) -> u32
 pub const fn concorde_segment::Found::view(&self) -> usize
+pub struct concorde_segment::Key(_)
+impl concorde_segment::Key
+pub fn concorde_segment::Key::as_bytes(&self) -> &[u8]
+impl core::cmp::Eq for concorde_segment::Key
+impl core::cmp::Ord for concorde_segment::Key
+pub fn concorde_segment::Key::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for concorde_segment::Key
+pub fn concorde_segment::Key::eq(&self, &Self) -> bool
+impl core::cmp::PartialEq<&[u8]> for concorde_segment::Key
+pub fn concorde_segment::Key::eq(&self, &&[u8]) -> bool
+impl core::cmp::PartialEq<[u8]> for concorde_segment::Key
+pub fn concorde_segment::Key::eq(&self, &[u8]) -> bool
+impl core::cmp::PartialEq<alloc::vec::Vec<u8>> for concorde_segment::Key
+pub fn concorde_segment::Key::eq(&self, &alloc::vec::Vec<u8>) -> bool
+impl core::cmp::PartialOrd for concorde_segment::Key
+pub fn concorde_segment::Key::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::AsRef<[u8]> for concorde_segment::Key
+pub fn concorde_segment::Key::as_ref(&self) -> &[u8]
+impl core::default::Default for concorde_segment::Key
+pub fn concorde_segment::Key::default() -> Self
+impl core::fmt::Debug for concorde_segment::Key
+pub fn concorde_segment::Key::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for concorde_segment::Key
+pub fn concorde_segment::Key::hash<H: core::hash::Hasher>(&self, &mut H)
+impl core::ops::deref::Deref for concorde_segment::Key
+pub type concorde_segment::Key::Target = [u8]
+pub fn concorde_segment::Key::deref(&self) -> &[u8]
 pub struct concorde_segment::Schema
 impl concorde_segment::Schema
 pub fn concorde_segment::Schema::fields(&self) -> &[concorde_segment::FieldSpec]
@@ -130,8 +157,8 @@ pub const fn concorde_segment::Segment<S>::doc_count(&self) -> u32
 pub fn concorde_segment::Segment<S>::docid(&self, &[u8]) -> core::result::Result<core::option::Option<u32>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::docids_of<K: core::convert::AsRef<[u8]>>(&self, &[K]) -> core::result::Result<alloc::vec::Vec<core::option::Option<u32>>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::field(&self, concorde_segment::FieldId) -> core::option::Option<concorde_segment::FieldStats>
-pub fn concorde_segment::Segment<S>::key(&self, u32) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, concorde_segment::CorruptSegment>
-pub fn concorde_segment::Segment<S>::keys_of(&self, &[u32]) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<S>::key(&self, u32) -> core::result::Result<core::option::Option<concorde_segment::Key>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<S>::keys_of(&self, &[u32]) -> core::result::Result<alloc::vec::Vec<concorde_segment::Key>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::lengths(&self, concorde_segment::FieldId) -> core::result::Result<alloc::vec::Vec<u32>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::norms(&self, concorde_segment::FieldId) -> &[u8]
 pub fn concorde_segment::Segment<S>::open(S) -> core::result::Result<Self, concorde_segment::CorruptSegment>

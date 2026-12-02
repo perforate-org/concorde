@@ -58,7 +58,7 @@ mod impact;
 mod norm;
 mod stats;
 
-pub use bm25::{B, Bm25, Bm25Params, Bm25Term, K1, SCORE_SCALE};
+pub use bm25::{B, Bm25, Bm25Params, Bm25Term, K1, SCORE_SCALE, TermWeight};
 pub use impact::{CorruptImpacts, Impact, Impacts, ImpactsBuf};
 pub use norm::{FieldNorm, Norms};
 pub use stats::CollectionStats;

@@ -65,7 +65,12 @@ impl<'a> FrontCoded<'a> {
         let ordered = if self.decoded == 0 {
             self.first.is_none_or(|first| suffix == first)
         } else {
-            suffix > replaced
+            // Keys share as much as they can, so the first bytes mostly decide.
+            let order = match (suffix.first(), replaced.first()) {
+                (Some(next), Some(previous)) if next != previous => next.cmp(previous),
+                _ => suffix.cmp(replaced),
+            };
+            order.is_gt()
         };
         if !ordered {
             return Err(CorruptSegment::Order);
@@ -138,5 +143,14 @@ mod tests {
             Err(CorruptSegment::Order)
         );
         assert_eq!(decode(b"a", &block(&[b"a", b"ab"])), Ok(b"ab".to_vec()));
+        // Sharing less than it could still orders by the whole suffix.
+        assert_eq!(
+            decode(b"ab", &[0, 2, b'a', b'b', 0, 2, b'a', b'c']),
+            Ok(b"ac".to_vec())
+        );
+        assert_eq!(
+            decode(b"ac", &[0, 2, b'a', b'c', 0, 2, b'a', b'b']),
+            Err(CorruptSegment::Order)
+        );
     }
 }

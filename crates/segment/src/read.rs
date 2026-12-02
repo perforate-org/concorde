@@ -3,9 +3,10 @@
 
 use crate::blocks::KeyGroups;
 use crate::blocks::{ListBase, TermGroups, TermLists};
-use crate::bytes::Cursor;
+use crate::bytes::{Cursor, compare};
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, Schema};
+use crate::key::Key;
 use crate::layout::{FieldEntry, KEY_BLOCK, Layout, build_impacts, split_term_key, term_key};
 use crate::postings::ListReader;
 use crate::source::{Source, Span, read_span};
@@ -28,7 +29,7 @@ pub struct Segment<S> {
     term_index: Vec<TermBlock>,
     key_index: Vec<KeyBlock>,
     /// The greatest key, empty without documents: a key above it needs no block read.
-    last_key: Vec<u8>,
+    last_key: Key,
     norms: BTreeMap<FieldId, Vec<u8>>,
 }
 
@@ -165,7 +166,7 @@ impl<S: Source> Segment<S> {
             layout,
             term_index,
             key_index,
-            last_key: Vec::new(),
+            last_key: Key::default(),
             norms,
         };
         if let Some(last) = segment.doc_count().checked_sub(1) {
@@ -331,7 +332,7 @@ impl<S: Source> Segment<S> {
     /// # Errors
     ///
     /// [`CorruptSegment`] when the key block holding it is damaged.
-    pub fn key(&self, docid: u32) -> Result<Option<Vec<u8>>, CorruptSegment> {
+    pub fn key(&self, docid: u32) -> Result<Option<Key>, CorruptSegment> {
         let docid = usize::try_from(docid).map_err(|_| CorruptSegment::Length)?;
         let (block, within) = (
             docid.checked_div(KEY_BLOCK).unwrap_or(0),
@@ -349,12 +350,12 @@ impl<S: Source> Segment<S> {
     ///
     /// [`CorruptSegment`] when the key block that would hold it is damaged.
     pub fn docid(&self, key: &[u8]) -> Result<Option<u32>, CorruptSegment> {
-        if key > self.last_key.as_slice() {
+        if key > self.last_key.as_bytes() {
             return Ok(None);
         }
         let block = self
             .key_index
-            .partition_point(|block| block.first.as_slice() <= key);
+            .partition_point(|block| compare(&block.first, key).is_le());
         let Some(at) = block.checked_sub(1) else {
             return Ok(None);
         };
@@ -373,8 +374,8 @@ impl<S: Source> Segment<S> {
     ///
     /// [`CorruptSegment::Order`] when `docids` are not ascending or one is past the last
     /// document, and [`CorruptSegment`] when a key block holding one is damaged.
-    pub fn keys_of(&self, docids: &[u32]) -> Result<Vec<Vec<u8>>, CorruptSegment> {
-        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(docids.len());
+    pub fn keys_of(&self, docids: &[u32]) -> Result<Vec<Key>, CorruptSegment> {
+        let mut keys: Vec<Key> = Vec::with_capacity(docids.len());
         let blocks = docids.chunk_by(|a, b| key_block_of(*a) == key_block_of(*b));
         for chunk in blocks {
             let Some(&first) = chunk.first() else {
@@ -388,7 +389,7 @@ impl<S: Source> Segment<S> {
                     .saturating_sub(start)
             });
             self.with_key_block(block, |groups| {
-                groups.keys_at(within, |_, key| keys.push(key.to_vec()))
+                groups.keys_at(within, |_, key| keys.push(Key::copied(key)))
             })?;
         }
         if keys.len() == docids.len() && docids.is_sorted() {
@@ -408,48 +409,67 @@ impl<S: Source> Segment<S> {
         &self,
         keys: &[K],
     ) -> Result<Vec<Option<u32>>, CorruptSegment> {
-        let block_of = |key: &K| {
-            let key = key.as_ref();
-            if key > self.last_key.as_slice() {
-                return None;
-            }
-            self.key_index
-                .partition_point(|block| block.first.as_slice() <= key)
-                .checked_sub(1)
+        let mut docids = alloc::vec![None; keys.len()];
+        // Only the keys within the segment's range need a lookup.
+        let Some(first) = self.key_index.first() else {
+            return Ok(docids);
         };
-        let blocks: Vec<Option<usize>> = keys.iter().map(block_of).collect();
-        let mut docids = Vec::with_capacity(keys.len());
-        let mut rest = keys;
-        for run in blocks.chunk_by(|a, b| a == b) {
-            let (chunk, after) = rest.split_at_checked(run.len()).unwrap_or((rest, &[]));
-            rest = after;
-            docids.extend(self.docids_in(run.first().copied().flatten(), chunk)?);
+        let start = keys.partition_point(|key| compare(key.as_ref(), &first.first).is_lt());
+        let end = keys.partition_point(|key| compare(key.as_ref(), &self.last_key).is_le());
+        let (Some(mut rest), Some(mut slots)) = (keys.get(start..end), docids.get_mut(start..end))
+        else {
+            return Ok(docids);
+        };
+        // Blocks ascend with the keys: each run of keys in one block is found by one search.
+        let mut block = 0;
+        while let Some(key) = rest.first() {
+            block = self.block_holding(block, key.as_ref());
+            let run = self
+                .key_index
+                .get(block.saturating_add(1))
+                .map_or(rest.len(), |next| {
+                    rest.partition_point(|key| compare(key.as_ref(), &next.first).is_lt())
+                });
+            let ((chunk, after), (chunk_slots, after_slots)) = (
+                rest.split_at_checked(run.max(1)).unwrap_or((rest, &[])),
+                core::mem::take(&mut slots)
+                    .split_at_mut_checked(run.max(1))
+                    .unwrap_or_default(),
+            );
+            self.docids_in(block, chunk, chunk_slots)?;
+            (rest, slots) = (after, after_slots);
         }
         Ok(docids)
     }
 
-    /// The docids of `keys` (ascending) in key block `block`, `None` for each it does not hold
-    /// and for all of them when there is no block.
+    /// The last key block at or after `from` whose first key is at most `key` (`from` when none
+    /// after it is).
+    fn block_holding(&self, from: usize, key: &[u8]) -> usize {
+        let after = self
+            .key_index
+            .get(from..)
+            .unwrap_or_default()
+            .partition_point(|block| compare(&block.first, key).is_le());
+        from.saturating_add(after.saturating_sub(1))
+    }
+
+    /// Writes the docids of `keys` (ascending), which key block `block` would hold, to `docids`:
+    /// those it does not hold stay as they are.
     fn docids_in<K: AsRef<[u8]>>(
         &self,
-        block: Option<usize>,
+        block: usize,
         keys: &[K],
-    ) -> Result<Vec<Option<u32>>, CorruptSegment> {
-        let mut docids = alloc::vec![None; keys.len()];
-        let Some(block) = block else {
-            return Ok(docids);
-        };
-        let mut found = Vec::new();
-        self.with_key_block(block, |groups| {
-            groups.positions(keys.iter().enumerate(), |at, index| found.push((at, index)))
-        })?;
+        docids: &mut [Option<u32>],
+    ) -> Result<(), CorruptSegment> {
         let base = block.saturating_mul(KEY_BLOCK);
-        for (at, index) in found {
+        let mut visit = |at: usize, index: usize| {
             if let Some(slot) = docids.get_mut(at) {
                 *slot = u32::try_from(base.saturating_add(index)).ok();
             }
-        }
-        Ok(docids)
+        };
+        self.with_key_block(block, |groups| {
+            groups.positions(keys.iter().enumerate(), &mut visit)
+        })
     }
 
     /// Every document key, in docid order.

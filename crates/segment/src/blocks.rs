@@ -1,6 +1,6 @@
 //! The image's front-coded blocks: the term dictionary's and the document keys'. Both
-//! front-code their entries ([`front`]) in restart groups of [`GROUP`](groups::GROUP) entries
-//! behind a table of group starts, so a lookup decodes one group instead of the block from its
+//! front-code their entries ([`front`]) in restart groups ([`KEY_GROUP`](key_block::KEY_GROUP)
+//! and [`TERM_GROUP`](term_block::TERM_GROUP) entries) behind a table of group starts, so a lookup decodes one group instead of the block from its
 //! start.
 
 mod front;
