@@ -62,8 +62,8 @@
 
 extern crate alloc;
 
-// Layers, each using only those before it: `field`; then `bytes` and `error`; then `layout` and
-// `postings`; then `read` and `write`; then `search`; then `merge`.
+// Layers, each using only those before it: `field`; then `bytes` and `error`; then `front` and
+// `source`; then `layout` and `postings`; then `read` and `write`; then `search`; then `merge`.
 mod bytes;
 mod error;
 mod field;
@@ -73,6 +73,7 @@ mod merge;
 mod postings;
 mod read;
 mod search;
+mod source;
 mod write;
 
 pub use error::{BuildError, CorruptSegment, MergeError};
@@ -81,4 +82,5 @@ pub use merge::merge;
 pub use postings::{DeletedDocs, Deletions, ListReader};
 pub use read::{FieldStats, Segment, TermPostings};
 pub use search::{Found, View, search};
+pub use source::Source;
 pub use write::{Document, SegmentWriter};

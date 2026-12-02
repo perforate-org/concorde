@@ -12,7 +12,10 @@ store or a few cells. Gleaph's text canister and OleaphDB use the same images.
 - `SegmentWriter` writes analyzed `Document`s (a key and units per field) as an image. Docids
   follow key order, so a key's docid is a binary search and a merge renumbers monotonically.
 - `Segment` opens an image and reads field statistics, a term's postings, a docid's key and a
-  key's docid. `Segment::verify` checks the footer's checksum.
+  key's docid. `Segment::verify` checks the footer's checksum. It reads the image through a
+  `Source` (a byte slice, or any storage that can copy out a range) and keeps only the term
+  and key indexes and the norms in memory, so a query reads a dictionary block per term, the
+  terms' lists and the hits' key blocks, not the whole image.
 - `search` ranks the live documents of several segments with BM25. Statistics (document count,
   total length, document frequency) are summed over the segments, deleted documents included, so
   they need no counter updated on every write and every replica that lists the same segments

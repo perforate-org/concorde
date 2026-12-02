@@ -51,6 +51,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Where the next read starts.
+    #[cfg(any(test, kani))]
     pub(crate) const fn offset(&self) -> usize {
         self.at
     }
@@ -147,13 +148,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// `bytes[start..start + len]`, or [`CorruptSegment::Truncated`].
-pub(crate) fn section(bytes: &[u8], start: usize, len: usize) -> Result<&[u8], CorruptSegment> {
-    let truncated = CorruptSegment::Truncated { offset: start };
-    let end = start.checked_add(len).ok_or(truncated)?;
-    bytes.get(start..end).ok_or(truncated)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,9 +197,6 @@ mod tests {
         assert_eq!(cursor.offset(), 7);
         assert!(!cursor.is_done());
         assert_eq!(cursor.u64(), Err(CorruptSegment::Truncated { offset: 7 }));
-        assert_eq!(section(&bytes, 8, 1), Ok(&[9][..]));
-        assert!(section(&bytes, 8, 2).is_err());
-        assert!(section(&bytes, usize::MAX, 2).is_err());
     }
 }
 

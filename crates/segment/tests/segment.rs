@@ -11,12 +11,14 @@ use concorde_index::Posting;
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, Norms};
 use concorde_segment::{
     Analyzer, BuildError, CorruptSegment, DeletedDocs, Document, FieldId, FieldSpec, Frequencies,
-    LengthNorms, MergeError, Schema, Segment, SegmentWriter, View, merge, search,
+    LengthNorms, MergeError, Schema, Segment, SegmentWriter, Source, View, merge, search,
 };
 use proptest::prelude::*;
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::cell::Cell;
 
 const BODY: FieldId = FieldId::new(0);
 const TAGS: FieldId = FieldId::new(7);
@@ -251,6 +253,70 @@ fn large_segments_span_blocks_and_store_impacts() {
     assert_eq!(keys, [&b"k00000"[..], b"k00007", b"k00014"]);
 }
 
+/// Storage that copies each range out, as a file or stable memory does, and counts the bytes.
+struct Copying {
+    image: Vec<u8>,
+    read: Cell<usize>,
+}
+
+impl Source for Copying {
+    fn size(&self) -> usize {
+        self.image.len()
+    }
+
+    fn read(&self, offset: usize, len: usize) -> Cow<'_, [u8]> {
+        self.read.set(self.read.get() + len);
+        Cow::Owned(self.image.get(offset..offset + len).unwrap().to_vec())
+    }
+}
+
+#[test]
+fn copying_sources_read_only_what_a_query_needs() {
+    let docs: Vec<Doc> = (0..20_000)
+        .map(|n| Doc {
+            key: format!("k{n:05}").into_bytes(),
+            body: vec![format!("w{}", n % 4000), format!("{:0>30}", n)],
+            tags: vec![],
+        })
+        .collect();
+    let image = write(&docs);
+    let copying = Copying {
+        image: image.clone(),
+        read: Cell::new(0),
+    };
+    let (borrowed, copied) = (
+        Segment::open(image.as_slice()).unwrap(),
+        Segment::open(&copying).unwrap(),
+    );
+    let none = DeletedDocs::new();
+    let opened = copying.read.get();
+    let ranked = |terms: &[&[u8]]| {
+        let expected = search(
+            &[View::new(&borrowed, &none)],
+            BODY,
+            terms,
+            Bm25Params::default(),
+            5,
+        );
+        let found = search(
+            &[View::new(&copied, &none)],
+            BODY,
+            terms,
+            Bm25Params::default(),
+            5,
+        );
+        assert_eq!(found, expected);
+    };
+    ranked(&[b"w7", b"w8"]);
+    // A dictionary block per term (4 KiB each), two short lists and the hits' key blocks: a
+    // sliver of the image, whatever its size.
+    let query = copying.read.get() - opened;
+    assert!(query < 16 * 1024, "{query} of {} bytes", image.len());
+    assert_eq!(copied.verify(), Ok(()));
+    let merged = merge(&[View::new(&copied, &none)]).unwrap();
+    assert_eq!(merged, image);
+}
+
 #[test]
 fn writer_and_schema_errors() {
     let mut writer = SegmentWriter::new(schema());
@@ -276,7 +342,7 @@ fn writer_and_schema_errors() {
         tags: vec![],
     };
     assert_reads_back(&image, &[empty(b"a"), empty(b"c")]);
-    assert_eq!(merge(&[]), Err(MergeError::NoInputs));
+    assert_eq!(merge::<&[u8]>(&[]), Err(MergeError::NoInputs));
     let other =
         SegmentWriter::new(Schema::new([FieldSpec::new(BODY, Analyzer::new(1, 2))]).unwrap())
             .finish()
@@ -388,7 +454,10 @@ fn damaged_headers_are_errors() {
         body: vec!["x".into()],
         tags: vec![],
     }]);
-    assert_eq!(Segment::open(&[]).unwrap_err(), CorruptSegment::BadMagic);
+    assert_eq!(
+        Segment::open(&[][..]).unwrap_err(),
+        CorruptSegment::BadMagic
+    );
     let mut format = image.clone();
     format[4] = 9;
     assert_eq!(
@@ -434,7 +503,7 @@ proptest! {
         ),
     ) {
         let images: Vec<Vec<u8>> = inputs.iter().map(|(docs, _)| write(docs)).collect();
-        let segments: Vec<Segment<'_>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
+        let segments: Vec<Segment<&Vec<u8>>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
         let mut survivors: BTreeMap<Vec<u8>, Doc> = BTreeMap::new();
         let deletions: Vec<DeletedDocs> = inputs
             .iter()
@@ -451,7 +520,7 @@ proptest! {
                 set
             })
             .collect();
-        let views: Vec<View<'_, '_>> = segments
+        let views: Vec<View<'_, &Vec<u8>>> = segments
             .iter()
             .zip(&deletions)
             .map(|(s, d)| View::new(s, d))
@@ -494,13 +563,13 @@ proptest! {
             })
             .collect();
         let images: Vec<Vec<u8>> = segments.iter().map(|(docs, _)| write(docs)).collect();
-        let opened: Vec<Segment<'_>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
+        let opened: Vec<Segment<&Vec<u8>>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
         let deletions: Vec<DeletedDocs> = opened
             .iter()
             .zip(&segments)
             .map(|(s, (_, gone))| gone.iter().map(|key| s.docid(key).unwrap().unwrap()).collect())
             .collect();
-        let views: Vec<View<'_, '_>> = opened.iter().zip(&deletions).map(|(s, d)| View::new(s, d)).collect();
+        let views: Vec<View<'_, &Vec<u8>>> = opened.iter().zip(&deletions).map(|(s, d)| View::new(s, d)).collect();
         let (field, prefix) = if tags { (TAGS, "t") } else { (BODY, "w") };
         let words: Vec<String> = query.iter().map(|w| format!("{prefix}{w}")).collect();
         let terms: Vec<&[u8]> = words.iter().map(String::as_bytes).collect();

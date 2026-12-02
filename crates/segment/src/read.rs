@@ -1,43 +1,47 @@
 //! Reading a segment image: its fields and statistics, a term's postings, and the documents'
 //! keys.
 
-use crate::bytes::{Cursor, section};
+use crate::bytes::Cursor;
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, Schema};
 use crate::front::FrontCoded;
 use crate::layout::{FieldEntry, KEY_BLOCK, Layout, build_impacts, split_term_key, term_key};
 use crate::postings::ListReader;
+use crate::source::{Source, Span, read_span};
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use concorde_index::Posting;
 use concorde_rank::CollectionStats;
 
-/// An opened segment image.
+/// An opened segment image, read from its [`Source`].
 ///
-/// Opening checks that the sections add up and decodes the two small indexes (the first term of
-/// each dictionary block, the first key of each key block); everything else is decoded when read,
-/// and damage is an error at the read that meets it. [`Self::verify`] checks the whole image
-/// against its checksum.
+/// Opening checks that the sections add up and keeps in memory what every query reads: the two
+/// small indexes (the first term of each dictionary block, the first key of each key block) and
+/// each field's norms. Everything else is read from the source when needed, and damage is an
+/// error at the read that meets it. [`Self::verify`] checks the whole image against its checksum.
 #[derive(Clone, Debug)]
-pub struct Segment<'a> {
-    layout: Layout<'a>,
-    term_index: Vec<TermBlock<'a>>,
-    key_index: Vec<KeyBlock<'a>>,
+pub struct Segment<S> {
+    source: S,
+    layout: Layout,
+    term_index: Vec<TermBlock>,
+    key_index: Vec<KeyBlock>,
+    norms: BTreeMap<FieldId, Vec<u8>>,
 }
 
 /// A dictionary block as the term index locates it.
-#[derive(Clone, Copy, Debug)]
-struct TermBlock<'a> {
-    first: &'a [u8],
+#[derive(Clone, Debug)]
+struct TermBlock {
+    first: Vec<u8>,
     block: usize,
     postings: usize,
     impacts: usize,
 }
 
 /// A key block as the key index locates it.
-#[derive(Clone, Copy, Debug)]
-struct KeyBlock<'a> {
-    first: &'a [u8],
+#[derive(Clone, Debug)]
+struct KeyBlock {
+    first: Vec<u8>,
     offset: usize,
 }
 
@@ -78,19 +82,19 @@ impl FieldStats {
     }
 }
 
-/// One term's postings in a segment.
-#[derive(Clone, Copy, Debug)]
-pub struct TermPostings<'a> {
+/// One term's postings in a segment, read from its source.
+#[derive(Clone, Debug)]
+pub struct TermPostings<'s> {
     spec: FieldSpec,
     df: u32,
-    list: &'a [u8],
-    impacts: &'a [u8],
+    list: Cow<'s, [u8]>,
+    impacts: Cow<'s, [u8]>,
 }
 
-impl<'a> TermPostings<'a> {
+impl TermPostings<'_> {
     /// Documents of the segment containing the term, deleted or not.
     #[must_use]
-    pub const fn df(self) -> u32 {
+    pub const fn df(&self) -> u32 {
         self.df
     }
 
@@ -99,8 +103,8 @@ impl<'a> TermPostings<'a> {
     /// # Errors
     ///
     /// [`CorruptSegment::Postings`] when the list's header is damaged.
-    pub fn reader(self) -> Result<ListReader<'a>, CorruptSegment> {
-        Ok(ListReader::new(self.list, self.spec.frequencies())?)
+    pub fn reader(&self) -> Result<ListReader<'_>, CorruptSegment> {
+        Ok(ListReader::new(&self.list, self.spec.frequencies())?)
     }
 
     /// Every posting, in docid order.
@@ -108,15 +112,15 @@ impl<'a> TermPostings<'a> {
     /// # Errors
     ///
     /// [`CorruptSegment::Postings`] when the list is damaged.
-    pub fn postings(self) -> Result<Vec<Posting>, CorruptSegment> {
+    pub fn postings(&self) -> Result<Vec<Posting>, CorruptSegment> {
         Ok(self.reader()?.collect()?)
     }
 
     /// The list's impact table: stored for a list of more than one block, otherwise built from
     /// the postings and `norms`, the field's norms.
-    pub(crate) fn impacts(self, norms: &[u8]) -> Result<Cow<'a, [u8]>, CorruptSegment> {
+    pub(crate) fn impacts(&self, norms: &[u8]) -> Result<Cow<'_, [u8]>, CorruptSegment> {
         if !self.impacts.is_empty() {
-            return Ok(Cow::Borrowed(self.impacts));
+            return Ok(Cow::Borrowed(&self.impacts));
         }
         Ok(Cow::Owned(build_impacts(
             self.postings()?,
@@ -126,24 +130,39 @@ impl<'a> TermPostings<'a> {
     }
 }
 
-impl<'a> Segment<'a> {
-    /// Opens `image`.
+impl<S: Source> Segment<S> {
+    /// Opens the image in `source`.
     ///
     /// # Errors
     ///
-    /// [`CorruptSegment`] when `image` is not a segment image of a format this version reads,
-    /// or its sections or indexes are damaged.
-    pub fn open(image: &'a [u8]) -> Result<Self, CorruptSegment> {
-        let layout = Layout::parse(image)?;
-        let term_index = read_term_index(layout.term_index(), layout.term_block_count())?;
+    /// [`CorruptSegment`] when `source` does not hold a segment image of a format this version
+    /// reads, or its sections or indexes are damaged.
+    pub fn open(source: S) -> Result<Self, CorruptSegment> {
+        let layout = Layout::parse(&source)?;
+        let term_index = read_term_index(
+            &read_span(&source, layout.term_index())?,
+            layout.term_block_count(),
+        )?;
         let key_blocks = usize::try_from(layout.doc_count())
             .map_err(|_| CorruptSegment::Length)?
             .div_ceil(KEY_BLOCK);
-        let key_index = read_key_index(layout.key_index(), key_blocks)?;
+        let key_index = read_key_index(&read_span(&source, layout.key_index())?, key_blocks)?;
+        let norms = layout
+            .schema()
+            .fields()
+            .iter()
+            .filter_map(|spec| layout.field(spec.id()))
+            .map(|entry| {
+                let norms = read_span(&source, entry.norms())?;
+                Ok((entry.spec().id(), norms.into_owned()))
+            })
+            .collect::<Result<_, CorruptSegment>>()?;
         Ok(Self {
+            source,
             layout,
             term_index,
             key_index,
+            norms,
         })
     }
 
@@ -153,7 +172,7 @@ impl<'a> Segment<'a> {
     ///
     /// [`CorruptSegment::Checksum`] when they differ.
     pub fn verify(&self) -> Result<(), CorruptSegment> {
-        if self.layout.checksum_matches() {
+        if self.layout.checksum_matches(&self.source) {
             Ok(())
         } else {
             Err(CorruptSegment::Checksum)
@@ -184,14 +203,19 @@ impl<'a> Segment<'a> {
         })
     }
 
-    fn entry(&self, field: FieldId) -> Option<&FieldEntry<'a>> {
+    fn entry(&self, field: FieldId) -> Option<&FieldEntry> {
         self.layout.field(field)
+    }
+
+    /// Reads `span` of the image.
+    fn read(&self, span: Span) -> Result<Cow<'_, [u8]>, CorruptSegment> {
+        read_span(&self.source, span)
     }
 
     /// The norm byte of each document in `field`, by docid; empty when the field keeps none.
     #[must_use]
-    pub fn norms(&self, field: FieldId) -> &'a [u8] {
-        self.entry(field).map_or(&[], FieldEntry::norms)
+    pub fn norms(&self, field: FieldId) -> &[u8] {
+        self.norms.get(&field).map_or(&[], Vec::as_slice)
     }
 
     /// The length of each document in `field`, by docid.
@@ -203,7 +227,8 @@ impl<'a> Segment<'a> {
         let Some(entry) = self.entry(field) else {
             return Ok(Vec::new());
         };
-        let mut cursor = Cursor::new(entry.lengths());
+        let bytes = self.read(entry.lengths())?;
+        let mut cursor = Cursor::new(&bytes);
         let count = usize::try_from(self.doc_count()).map_err(|_| CorruptSegment::Length)?;
         let lengths = (0..count)
             .map(|_| cursor.varint_u32())
@@ -216,12 +241,12 @@ impl<'a> Segment<'a> {
     ///
     /// # Errors
     ///
-    /// [`CorruptSegment`] when the dictionary block holding it is damaged.
+    /// [`CorruptSegment`] when the dictionary block holding it or its lists are damaged.
     pub fn term(
         &self,
         field: FieldId,
         term: &[u8],
-    ) -> Result<Option<TermPostings<'a>>, CorruptSegment> {
+    ) -> Result<Option<TermPostings<'_>>, CorruptSegment> {
         let target = term_key(field, term);
         let Some(entry) = self.entry(field) else {
             return Ok(None);
@@ -229,24 +254,24 @@ impl<'a> Segment<'a> {
         let spec = entry.spec();
         let block = self
             .term_index
-            .partition_point(|block| block.first <= target.as_slice());
+            .partition_point(|block| block.first.as_slice() <= target.as_slice());
         let Some(at) = block.checked_sub(1) else {
             return Ok(None);
         };
         let mut found = None;
-        self.scan_block(at, |key, postings| match key.cmp(target.as_slice()) {
+        self.scan_block(at, |key, raw| match key.cmp(target.as_slice()) {
             core::cmp::Ordering::Less => Scan::Continue,
             core::cmp::Ordering::Equal => {
-                found = Some(postings.with(spec));
+                found = Some(raw);
                 Scan::Stop
             }
             core::cmp::Ordering::Greater => Scan::Stop,
         })?;
-        Ok(found)
+        found.map(|raw| self.postings_of(raw, spec)).transpose()
     }
 
     /// Every term key with its postings, in dictionary order.
-    pub(crate) fn terms(&self) -> Result<Vec<(Vec<u8>, TermPostings<'a>)>, CorruptSegment> {
+    pub(crate) fn terms(&self) -> Result<Vec<(Vec<u8>, TermPostings<'_>)>, CorruptSegment> {
         let mut raw = Vec::new();
         for at in 0..self.term_index.len() {
             self.scan_block(at, |key, term| {
@@ -260,40 +285,49 @@ impl<'a> Segment<'a> {
                     .and_then(|(field, _)| self.entry(field))
                     .ok_or(CorruptSegment::Order)?
                     .spec();
-                Ok((key, term.with(spec)))
+                Ok((key, self.postings_of(term, spec)?))
             })
             .collect()
+    }
+
+    /// Reads the lists of a dictionary entry as postings of a field `spec`.
+    fn postings_of(
+        &self,
+        raw: RawTerm,
+        spec: FieldSpec,
+    ) -> Result<TermPostings<'_>, CorruptSegment> {
+        Ok(TermPostings {
+            spec,
+            df: raw.df,
+            list: self.read(raw.list)?,
+            impacts: self.read(raw.impacts)?,
+        })
     }
 
     /// Calls `visit` on each entry of dictionary block `at` until it says to stop.
     fn scan_block(
         &self,
         at: usize,
-        mut visit: impl FnMut(&[u8], RawTerm<'a>) -> Scan,
+        mut visit: impl FnMut(&[u8], RawTerm) -> Scan,
     ) -> Result<(), CorruptSegment> {
         let block = self.term_index.get(at).ok_or(CorruptSegment::Order)?;
         let end = self
             .term_index
             .get(at.saturating_add(1))
             .map_or_else(|| self.layout.term_blocks().len(), |next| next.block);
-        let bytes =
-            self.layout
-                .term_blocks()
-                .get(block.block..end)
-                .ok_or(CorruptSegment::Truncated {
-                    offset: block.block,
-                })?;
-        let mut cursor = Cursor::new(bytes);
+        let blocks = self.layout.term_blocks();
+        let bytes = self.read(blocks.sub(block.block, end.saturating_sub(block.block))?)?;
+        let mut cursor = Cursor::new(&bytes);
         let count = cursor.len()?;
-        let mut keys = FrontCoded::new(block.first);
+        let mut keys = FrontCoded::new(&block.first);
         let (mut postings_at, mut impacts_at) = (block.postings, block.impacts);
         for _ in 0..count {
             let key = keys.next_key(&mut cursor)?;
             let df = cursor.varint_u32()?;
             let list_len = cursor.len()?;
             let impacts_len = cursor.len()?;
-            let list = section(self.layout.postings(), postings_at, list_len)?;
-            let impacts = section(self.layout.impacts(), impacts_at, impacts_len)?;
+            let list = self.layout.postings().sub(postings_at, list_len)?;
+            let impacts = self.layout.impacts().sub(impacts_at, impacts_len)?;
             postings_at = postings_at.saturating_add(list_len);
             impacts_at = impacts_at.saturating_add(impacts_len);
             if visit(key, RawTerm { df, list, impacts }) == Scan::Stop {
@@ -335,7 +369,9 @@ impl<'a> Segment<'a> {
     ///
     /// [`CorruptSegment`] when the key block that would hold it is damaged.
     pub fn docid(&self, key: &[u8]) -> Result<Option<u32>, CorruptSegment> {
-        let block = self.key_index.partition_point(|block| block.first <= key);
+        let block = self
+            .key_index
+            .partition_point(|block| block.first.as_slice() <= key);
         let Some(at) = block.checked_sub(1) else {
             return Ok(None);
         };
@@ -385,19 +421,14 @@ impl<'a> Segment<'a> {
             .key_index
             .get(block.saturating_add(1))
             .map_or_else(|| self.layout.keys().len(), |next| next.offset);
-        let bytes = self
-            .layout
-            .keys()
-            .get(entry.offset..end)
-            .ok_or(CorruptSegment::Truncated {
-                offset: entry.offset,
-            })?;
+        let keys = self.layout.keys();
+        let bytes = self.read(keys.sub(entry.offset, end.saturating_sub(entry.offset))?)?;
         let docs = usize::try_from(self.doc_count()).map_err(|_| CorruptSegment::Length)?;
         let count = docs
             .saturating_sub(block.saturating_mul(KEY_BLOCK))
             .min(KEY_BLOCK);
-        let mut cursor = Cursor::new(bytes);
-        let mut keys = FrontCoded::new(entry.first);
+        let mut cursor = Cursor::new(&bytes);
+        let mut keys = FrontCoded::new(&entry.first);
         for index in 0..count {
             if visit(index, keys.next_key(&mut cursor)?) == Scan::Stop {
                 return Ok(());
@@ -407,24 +438,12 @@ impl<'a> Segment<'a> {
     }
 }
 
-/// A dictionary entry before its field is known.
+/// A dictionary entry before its field is known: its document frequency and where its lists are.
 #[derive(Clone, Copy, Debug)]
-struct RawTerm<'a> {
+struct RawTerm {
     df: u32,
-    list: &'a [u8],
-    impacts: &'a [u8],
-}
-
-impl<'a> RawTerm<'a> {
-    /// The entry as postings of a field `spec`.
-    const fn with(self, spec: FieldSpec) -> TermPostings<'a> {
-        TermPostings {
-            spec,
-            df: self.df,
-            list: self.list,
-            impacts: self.impacts,
-        }
-    }
+    list: Span,
+    impacts: Span,
 }
 
 /// Whether a scan goes on.
@@ -435,12 +454,12 @@ enum Scan {
 }
 
 /// Decodes the term index: `count` blocks, first keys strictly increasing.
-fn read_term_index(bytes: &[u8], count: u32) -> Result<Vec<TermBlock<'_>>, CorruptSegment> {
+fn read_term_index(bytes: &[u8], count: u32) -> Result<Vec<TermBlock>, CorruptSegment> {
     let mut cursor = Cursor::new(bytes);
-    let mut blocks: Vec<TermBlock<'_>> = Vec::new();
+    let mut blocks: Vec<TermBlock> = Vec::new();
     for _ in 0..count {
         let block = TermBlock {
-            first: cursor.bytes()?,
+            first: cursor.bytes()?.to_vec(),
             block: cursor.len()?,
             postings: cursor.len()?,
             impacts: cursor.len()?,
@@ -460,12 +479,12 @@ fn read_term_index(bytes: &[u8], count: u32) -> Result<Vec<TermBlock<'_>>, Corru
 }
 
 /// Decodes the key index: `count` blocks, first keys strictly increasing.
-fn read_key_index(bytes: &[u8], count: usize) -> Result<Vec<KeyBlock<'_>>, CorruptSegment> {
+fn read_key_index(bytes: &[u8], count: usize) -> Result<Vec<KeyBlock>, CorruptSegment> {
     let mut cursor = Cursor::new(bytes);
-    let mut blocks: Vec<KeyBlock<'_>> = Vec::new();
+    let mut blocks: Vec<KeyBlock> = Vec::new();
     for _ in 0..count {
         let block = KeyBlock {
-            first: cursor.bytes()?,
+            first: cursor.bytes()?.to_vec(),
             offset: cursor.len()?,
         };
         if let Some(previous) = blocks.last()

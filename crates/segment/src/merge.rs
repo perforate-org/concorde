@@ -5,6 +5,7 @@ use crate::field::{FieldId, Schema};
 use crate::layout::Draft;
 use crate::read::Segment;
 use crate::search::View;
+use crate::source::Source;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
@@ -20,7 +21,7 @@ use core::cmp::Reverse;
 /// [`MergeError::NoInputs`] for no inputs, [`MergeError::SchemaMismatch`] when the inputs'
 /// schemas differ, [`MergeError::Corrupt`] when an input is damaged, and [`MergeError::Build`]
 /// when the output cannot be written.
-pub fn merge(inputs: &[View<'_, '_>]) -> Result<Vec<u8>, MergeError> {
+pub fn merge<S: Source>(inputs: &[View<'_, S>]) -> Result<Vec<u8>, MergeError> {
     let schema = inputs
         .first()
         .ok_or(MergeError::NoInputs)?
@@ -71,9 +72,9 @@ pub fn merge(inputs: &[View<'_, '_>]) -> Result<Vec<u8>, MergeError> {
 }
 
 /// Adds the postings of `segment`'s documents that `remap` keeps, under their new docids.
-fn carry_postings(
+fn carry_postings<S: Source>(
     draft: &mut Draft,
-    segment: &Segment<'_>,
+    segment: &Segment<S>,
     remap: &[Option<u32>],
 ) -> Result<(), MergeError> {
     for (key, postings) in segment.terms()? {
@@ -93,8 +94,8 @@ fn carry_postings(
 }
 
 /// Every field's lengths of `segment`, by docid.
-fn all_lengths(
-    segment: &Segment<'_>,
+fn all_lengths<S: Source>(
+    segment: &Segment<S>,
     schema: &Schema,
 ) -> Result<BTreeMap<FieldId, Vec<u32>>, MergeError> {
     schema
