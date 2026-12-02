@@ -59,4 +59,7 @@ exclude_re = [
     # Term blocks are never empty and a saved cursor points inside its block, so a cursor never
     # reaches `load` at its block's length: either check moves past only the blocks it ends.
     "replace < with <= in TermReader<'a, S>::load",
+    # A document reader filled again from its cursor reads the same keys and lengths, and one
+    # past its last document reads an empty block: the check only skips the read.
+    "replace \\|\\| with && in DocReader<'a, S>::fill",
 ]
