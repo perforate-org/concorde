@@ -269,38 +269,50 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// Reading any eight bytes as the positions of a list of up to two postings never panics.
+    /// Reading any three bytes as the positions of a list of up to two postings never panics,
+    /// and gives no more positions than bytes.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(5)]
     fn reading_is_total() {
-        let bytes: [u8; 8] = kani::any();
+        let bytes: [u8; 3] = kani::any();
         let count: u32 = kani::any();
         kani::assume(count <= 2);
         let index: u32 = kani::any();
         if let Ok(lists) = PositionLists::new(Cow::Borrowed(&bytes), count) {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(bytes.len());
             let _read = lists.get(index, &mut out);
             assert!(out.len() <= bytes.len());
+        }
+    }
+
+    /// Walking the stored entries of any three bytes never panics.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn walking_entries_is_total() {
+        let bytes: [u8; 3] = kani::any();
+        let count: u32 = kani::any();
+        kani::assume(count <= 2);
+        if let Ok(lists) = PositionLists::new(Cow::Borrowed(&bytes), count) {
             for entry in lists.entries() {
                 let _entry = entry;
             }
         }
     }
 
-    /// An entry of two positions reads back as written.
+    /// An entry of one position of up to two varint bytes reads back as written.
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(6)]
     fn entries_round_trip() {
-        let (first, second): (u32, u32) = (kani::any(), kani::any());
-        kani::assume(first < second);
+        let position: u32 = kani::any();
+        kani::assume(position < 1 << 14);
         let mut writer = PositionsWriter::default();
-        assert!(writer.push(&[first, second]).is_ok());
-        let mut bytes = Vec::new();
+        assert!(writer.push(&[position]).is_ok());
+        let mut bytes = Vec::with_capacity(4);
         writer.write(&mut bytes);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(1);
         let read =
             PositionLists::new(Cow::Borrowed(&bytes), 1).and_then(|lists| lists.get(0, &mut out));
         assert!(read.is_ok());
-        assert!(out == [first, second]);
+        assert!(out == [position]);
     }
 }

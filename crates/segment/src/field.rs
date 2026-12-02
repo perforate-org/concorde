@@ -95,8 +95,8 @@ const NO_FREQUENCIES: u8 = 1;
 const NO_NORMS: u8 = 1 << 1;
 /// Option bit: postings with positions.
 const POSITIONS: u8 = 1 << 2;
-/// Every option bit this version reads.
-const KNOWN: u8 = NO_FREQUENCIES | NO_NORMS | POSITIONS;
+/// Every option bit this version reads: the three above.
+const KNOWN: u8 = 0b111;
 
 impl FieldSpec {
     /// Field `id` analyzed by `analyzer`, with frequencies and norms kept and no positions.

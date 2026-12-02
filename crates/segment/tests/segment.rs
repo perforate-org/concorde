@@ -611,6 +611,8 @@ fn phrases_need_positions_and_respect_the_analyzer_positions() {
     );
     assert_eq!(matches(&Phrase::consecutive(["tokyo", "tower"])), 0);
     assert_eq!(segment.lengths(TEXT).unwrap(), [4]);
+    let postings = segment.term(TEXT, b"kyo").unwrap().unwrap();
+    assert!(format!("{postings:?}").contains("Stored { span"));
 }
 
 #[test]

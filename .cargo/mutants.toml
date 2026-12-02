@@ -19,6 +19,8 @@ exclude_re = [
     "replace < with <= in Impacts<'a>::get",
     # A posting in the last entry's block matches the arm before; an insert there only widens.
     'replace > with >= in ImpactsBuf::record',
+    # The option bits are distinct, so joining them with `^` is the same as with `|`.
+    'replace \| with \^ in FieldSpec::options',
     # `low` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
     'replace \| with \^ in write_leb128',
     # The shifted gap's low bit is 0, so folding the tf flag in with `^` is the same as with `|`.
