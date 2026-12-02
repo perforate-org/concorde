@@ -678,7 +678,10 @@ fn phrase_queries_require_every_phrase_and_score_the_other_terms() {
     assert_eq!(both.len(), 1);
     assert_eq!(both[0].0, b"a");
     let no_phrase: [Phrase; 0] = [];
-    assert_eq!(ranked(&PhraseQuery::new(no_phrase, ["x"])), []);
+    let without = PhraseQuery::new(no_phrase, ["x"]);
+    assert!(without.is_empty());
+    assert!(!PhraseQuery::new([xy()], ["x"]).is_empty());
+    assert_eq!(ranked(&without), []);
 }
 
 #[test]

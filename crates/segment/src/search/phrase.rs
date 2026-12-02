@@ -208,7 +208,7 @@ pub fn search_phrase<S: Source>(
     let Some(&spec) = specs.first() else {
         return Ok(Vec::new());
     };
-    if k == 0 || query.is_empty() {
+    if k == 0 {
         return Ok(Vec::new());
     }
     let bm25 = Bm25::new(params_for(spec, params), collection(views, field));
@@ -334,8 +334,12 @@ impl<'q, 'p> Matcher<'q, 'p> {
     }
 
     /// Moves every reader to the first docid from `target` on that all of them hold, taking
-    /// them in `order`; `None` when one runs out first.
+    /// them in `order`; `None` when one runs out first, or when there is no reader: a query
+    /// without a phrase holds no docid.
     fn align(&mut self, order: &[usize], mut target: u32) -> Result<Option<u32>, PhraseError> {
+        if order.is_empty() {
+            return Ok(None);
+        }
         // Readers known to stand at `target`, the last one moved included.
         let mut agreed = 0usize;
         for &at in order.iter().cycle() {
