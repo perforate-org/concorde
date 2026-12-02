@@ -44,6 +44,8 @@ exclude_re = [
     'replace & with \| in leb128_in',
     # A word's base docid has its low six bits clear, so adding the bit with `^` is `|`.
     'replace \| with \^ in DeletedDocs::next',
+    # A one-byte varint taken by the general loop decodes the same: the check is a shortcut.
+    'replace & with \| in Cursor<.a>::varint',
     # `low_seven` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
     'replace \| with \^ in put_varint',
 ]

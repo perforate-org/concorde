@@ -138,4 +138,33 @@ mod tests {
         assert!(set.insert(Key::copied(&[9; 31])));
         assert!(!set.insert(Key::copied(&[9; 31])));
     }
+
+    /// Collects what a value feeds a hasher.
+    #[derive(Default)]
+    struct Fed(Vec<u8>);
+
+    impl Hasher for Fed {
+        fn finish(&self) -> u64 {
+            0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    #[test]
+    fn keys_equal_and_hash_as_their_bytes() {
+        let key = Key::copied(&[4, 5]);
+        assert!(key == *[4u8, 5].as_slice());
+        assert!(key != *[4u8, 6].as_slice());
+        assert!(key != [4u8].as_slice());
+        assert!(key != vec![5u8]);
+        assert!(key != Key::copied(&[4]));
+        let (mut by_key, mut by_bytes) = (Fed::default(), Fed::default());
+        key.hash(&mut by_key);
+        [4u8, 5].as_slice().hash(&mut by_bytes);
+        assert_eq!(by_key.0, by_bytes.0);
+        assert!(by_key.0.ends_with(&[4, 5]));
+    }
 }

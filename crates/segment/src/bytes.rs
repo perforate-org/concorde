@@ -135,15 +135,22 @@ impl<'a> Cursor<'a> {
     }
 
     /// A LEB128 varint of at most ten bytes that fits a `u64`.
+    #[inline]
     pub(crate) fn varint(&mut self) -> Result<u64, CorruptSegment> {
-        let start = self.at;
         // Lengths and counts mostly fit one byte.
-        if let Some(&byte) = self.bytes.get(start)
+        if let Some(&byte) = self.bytes.get(self.at)
             && byte & CONTINUES == 0
         {
-            self.at = start.saturating_add(1);
+            self.at = self.at.saturating_add(1);
             return Ok(u64::from(byte));
         }
+        self.long_varint()
+    }
+
+    /// [`Self::varint`] past its one-byte shortcut.
+    #[inline(never)]
+    fn long_varint(&mut self) -> Result<u64, CorruptSegment> {
+        let start = self.at;
         let bad = CorruptSegment::Varint { offset: start };
         let mut value = 0u64;
         for index in 0..MAX_VARINT {
