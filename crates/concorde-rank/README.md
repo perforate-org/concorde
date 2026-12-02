@@ -10,12 +10,13 @@ crate stays `no_std` and free of floating point, and the top-k driver sums score
 | --- | --- | --- | --- |
 | `CollectionStats` | per field | `add_doc` / `remove_doc` | as documents come and go |
 | norms | 1 byte per docid | `FieldNorm::from_len` | once, when the document is written |
-| impacts | 3+ bytes per docid block the term occurs in | `ImpactsBuf::record` | as postings are appended |
+| impacts | 2 bytes per 128 postings of the term | `ImpactsBuf::record` | as postings are appended |
 
 A norm is the document's length on a log scale (exact below 24 tokens, within 1/8 above). An
-impact is the largest tf and the smallest norm among a term's postings in one 128-docid block.
-The table is sparse: blocks without the term cost nothing, since the top-k driver only asks for
-the blocks of a list's own postings.
+impact is the largest tf and the smallest norm among one block of 128 postings of a term's
+list. Blocks are positional, so the table costs two bytes per 128 postings whatever docids the
+list spans; the top-k driver applies each bound up to the block's last docid, which the posting
+list's skip index records.
 
 ## Why impacts, not stored score bounds
 
@@ -43,8 +44,8 @@ let norms: Vec<u8> = lens
 let (docids, tfs) = ([0, 1, 2], [2, 1, 5]);
 let postings = encode_freq_varint(&docids, &tfs)?;
 let mut impacts = ImpactsBuf::new();
-for (&docid, &tf) in docids.iter().zip(&tfs) {
-    impacts.record(docid, u8::try_from(tf)?, FieldNorm::from_len(lens[docid as usize]));
+for (position, (&docid, &tf)) in (0..).zip(docids.iter().zip(&tfs)) {
+    impacts.record(position, u8::try_from(tf)?, FieldNorm::from_len(lens[docid as usize]));
 }
 
 let bm25 = Bm25::new(Bm25Params::default(), stats);

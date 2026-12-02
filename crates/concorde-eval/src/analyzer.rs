@@ -1,5 +1,11 @@
 //! Text to indexable units.
 
+mod morph;
+
+pub use morph::{CjkBigrams, MorphAnalyzer};
+
+use crate::error::EvalError;
+
 /// Turns text into the units an engine indexes and looks up.
 ///
 /// The same analyzer runs over documents and queries; units keep input order and repeat as often as they occur, so a
@@ -9,7 +15,23 @@ pub trait Analyzer {
     fn name(&self) -> String;
 
     /// The units of `text`, in input order, duplicates kept.
-    fn analyze(&self, text: &str) -> Vec<String>;
+    ///
+    /// # Errors
+    ///
+    /// [`EvalError::Engine`] when the analyzer cannot take `text` (a dictionary analyzer's line
+    /// bound, say).
+    fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError>;
+}
+
+/// A borrowed analyzer analyzes as its referent, so one opened dictionary serves several engines.
+impl<A: Analyzer + ?Sized> Analyzer for &A {
+    fn name(&self) -> String {
+        (**self).name()
+    }
+
+    fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError> {
+        (**self).analyze(text)
+    }
 }
 
 /// A dependency-free analyzer for running the harness on its own.
@@ -37,34 +59,46 @@ impl Analyzer for SimpleAnalyzer {
         "simple".to_owned()
     }
 
-    fn analyze(&self, text: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut word = String::new();
-        let mut run: Vec<char> = Vec::new();
-        for c in text
-            .chars()
-            .map(fold_fullwidth)
-            .flat_map(char::to_lowercase)
-        {
-            match class(c) {
-                Class::Cjk => {
-                    flush_word(&mut word, &mut out);
-                    run.push(c);
-                }
-                Class::Word => {
-                    flush_run(&mut run, &mut out);
-                    word.push(c);
-                }
-                Class::Separator => {
-                    flush_word(&mut word, &mut out);
-                    flush_run(&mut run, &mut out);
-                }
+    fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError> {
+        Ok(simple_units(text))
+    }
+}
+
+/// [`SimpleAnalyzer`]'s units: infallible, and shared with [`MorphAnalyzer`]'s bigrams.
+fn simple_units(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut run: Vec<char> = Vec::new();
+    for c in text
+        .chars()
+        .map(fold_fullwidth)
+        .flat_map(char::to_lowercase)
+    {
+        match class(c) {
+            Class::Cjk => {
+                flush_word(&mut word, &mut out);
+                run.push(c);
+            }
+            Class::Word => {
+                flush_run(&mut run, &mut out);
+                word.push(c);
+            }
+            Class::Separator => {
+                flush_word(&mut word, &mut out);
+                flush_run(&mut run, &mut out);
             }
         }
-        flush_word(&mut word, &mut out);
-        flush_run(&mut run, &mut out);
-        out
     }
+    flush_word(&mut word, &mut out);
+    flush_run(&mut run, &mut out);
+    out
+}
+
+/// [`simple_units`]' CJK bigrams and lone CJK characters, without its words.
+fn cjk_units(text: &str) -> impl Iterator<Item = String> {
+    simple_units(text)
+        .into_iter()
+        .filter(|unit| unit.chars().all(|c| matches!(class(c), Class::Cjk)))
 }
 
 /// What a character contributes to.
@@ -124,7 +158,7 @@ mod tests {
 
     #[test]
     fn splits_words_and_bigrams_cjk_runs() {
-        let units = SimpleAnalyzer.analyze("Rust の全文検索 ＤＢ, v2!");
+        let units = simple_units("Rust の全文検索 ＤＢ, v2!");
         assert_eq!(
             units,
             ["rust", "の全", "全文", "文検", "検索", "db", "v2"].map(str::to_owned)
@@ -133,15 +167,12 @@ mod tests {
 
     #[test]
     fn keeps_a_lone_cjk_character() {
-        assert_eq!(
-            SimpleAnalyzer.analyze("犬 cat"),
-            ["犬", "cat"].map(str::to_owned)
-        );
+        assert_eq!(simple_units("犬 cat"), ["犬", "cat"].map(str::to_owned));
     }
 
     #[test]
     fn empty_and_separator_only_text_has_no_units() {
-        assert_eq!(SimpleAnalyzer.analyze(""), Vec::<String>::new());
-        assert_eq!(SimpleAnalyzer.analyze(" .,;、。"), Vec::<String>::new());
+        assert_eq!(simple_units(""), Vec::<String>::new());
+        assert_eq!(simple_units(" .,;、。"), Vec::<String>::new());
     }
 }

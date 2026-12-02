@@ -10,7 +10,7 @@
 
 use concorde_index::{
     CorruptPostings, FreqVarintReader, Hit, Posting, PostingReader, QueryList, TfParts, TfScorer,
-    docid_block, encode_freq_varint, topk_disjunctive,
+    encode_freq_varint, posting_block, topk_disjunctive,
 };
 use proptest::prelude::*;
 extern crate alloc;
@@ -31,11 +31,11 @@ impl Term {
             .saturating_add(parts.part(u8::try_from(tf).unwrap_or(u8::MAX)))
     }
 
-    /// Tight per-docid-block bounds: the largest contribution in each block.
+    /// Tight per-block bounds: the largest contribution in each block of 128 postings.
     fn tight_bounds(&self, parts: &TfParts) -> Vec<u32> {
         let mut bounds = Vec::new();
-        for (&docid, &tf) in self.docids.iter().zip(&self.tfs) {
-            let block = docid_block(docid);
+        for (position, &tf) in (0u32..).zip(&self.tfs) {
+            let block = posting_block(position);
             if bounds.len() <= block {
                 bounds.resize(block + 1, 0);
             }
@@ -75,6 +75,10 @@ impl<R: PostingReader> PostingReader for Counting<R> {
         self.inner.pos()
     }
 
+    fn block_end(&self, block: u32) -> Option<u32> {
+        self.inner.block_end(block)
+    }
+
     fn peek(&mut self) -> Result<Option<u32>, CorruptPostings> {
         self.inner.peek()
     }
@@ -112,7 +116,9 @@ fn drive(terms: &[Term], parts: &TfParts, k: usize, bounds: Bounds) -> (Vec<(u32
         .iter()
         .map(|t| match bounds {
             Bounds::Tight => t.tight_bounds(parts),
-            Bounds::Loose => vec![u32::MAX; docid_block(*t.docids.last().unwrap()) + 1],
+            Bounds::Loose => {
+                vec![u32::MAX; posting_block(u32::try_from(t.docids.len()).unwrap() - 1) + 1]
+            }
             Bounds::Missing => Vec::new(),
         })
         .collect();
@@ -242,7 +248,7 @@ fn hits_order_by_score_then_lower_docid() {
 fn damaged_lists_are_errors() {
     let parts = identity();
     let mut bytes = encode_freq_varint(&[3, 9], &[1, 1]).unwrap();
-    bytes[6] = 0; // the second gap
+    bytes[5] = 1; // the second gap: 0, with tf 1
     let mut lists = [QueryList::new(
         FreqVarintReader::new(&bytes).unwrap(),
         TfScorer::new(1, &parts, &[]),

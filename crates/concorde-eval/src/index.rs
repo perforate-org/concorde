@@ -13,7 +13,7 @@ use crate::inverted::{distinct_units, engine, footprint, invert, too_large};
 use crate::retriever::{Footprint, Retriever};
 use crate::scoring::{CollectionStats, Scoring};
 use concorde_index::{
-    FreqVarintReader, QueryList, TfScorer, docid_block, encode_freq_varint, topk_disjunctive,
+    FreqVarintReader, QueryList, TfScorer, encode_freq_varint, posting_block, topk_disjunctive,
 };
 use std::collections::HashMap;
 
@@ -24,7 +24,7 @@ struct TermList {
     document_frequency: u32,
     /// `encode_freq_varint` bytes; each posting's byte is the scoring's posting value.
     postings: Vec<u8>,
-    /// The largest stored byte per docid block.
+    /// The largest stored byte per block of 128 postings.
     block_max: Vec<u8>,
 }
 
@@ -57,7 +57,7 @@ impl<A: Analyzer, S: Scoring> Retriever for ConcordeIndex<A, S> {
 
     fn search(&self, query: &str, k: usize) -> Result<Vec<u32>, EvalError> {
         let mut opened = Vec::new();
-        for unit in distinct_units(&self.analyzer, query) {
+        for unit in distinct_units(&self.analyzer, query)? {
             let Some(list) = self.terms.get(&unit) else {
                 continue;
             };
@@ -112,13 +112,13 @@ impl<A: Analyzer, S: Scoring> ConcordeIndex<A, S> {
         let mut docids = Vec::with_capacity(postings.len());
         let mut values = Vec::with_capacity(postings.len());
         let mut block_max: Vec<u8> = Vec::new();
-        for &(docid, tf) in postings {
+        for (position, &(docid, tf)) in (0u32..).zip(postings) {
             let length = lengths
                 .get(usize::try_from(docid).unwrap_or(usize::MAX))
                 .copied()
                 .unwrap_or(0);
             let value = self.scoring.posting_value(tf, length, &self.stats);
-            let block = docid_block(docid);
+            let block = posting_block(position);
             if block_max.len() <= block {
                 block_max.resize(block.saturating_add(1), 0);
             }

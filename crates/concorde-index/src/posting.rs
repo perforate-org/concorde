@@ -1,5 +1,6 @@
 //! The cursor contract every posting list honours, and the unencoded list.
 
+use crate::block::block_start;
 use crate::error::CorruptPostings;
 
 /// One posting: a document and the term's frequency in it.
@@ -37,7 +38,8 @@ impl Posting {
 ///
 /// Implement it to filter or wrap another reader (deleted documents, a candidate set): forward
 /// [`Self::advance`] and [`Self::next_step`] to the inner reader's, so skipping and decoding stay
-/// the codec's.
+/// the codec's, and [`Self::pos`] and [`Self::block_end`], so block bounds stay aligned with the
+/// stored list's blocks.
 pub trait PostingReader {
     /// Postings in the whole list, consumed or not; known without decoding.
     fn len(&self) -> u32;
@@ -48,7 +50,18 @@ pub trait PostingReader {
     }
 
     /// Postings consumed so far: the frontier's position in the list.
+    ///
+    /// The top-k driver finds the frontier's block from it ([`posting_block`](crate::posting_block())),
+    /// so a wrapper that filters postings must forward the stored list's position, not count
+    /// the postings it lets through.
     fn pos(&self) -> u32;
+
+    /// The last docid of block `block` ([`posting_block`](crate::posting_block()) positions), or
+    /// `None` when `block` is the list's last block (or past it): its postings run to the end.
+    ///
+    /// The top-k driver applies a block's bound up to this docid and skips past it, so a wrapper
+    /// must forward it from the reader whose positions its scorer's blocks count.
+    fn block_end(&self, block: u32) -> Option<u32>;
 
     /// Whether every posting has been consumed.
     fn is_exhausted(&self) -> bool {
@@ -128,6 +141,14 @@ impl PostingReader for PlainReader<'_> {
 
     fn pos(&self) -> u32 {
         u32::try_from(self.pos).unwrap_or(u32::MAX)
+    }
+
+    fn block_end(&self, block: u32) -> Option<u32> {
+        let end = usize::try_from(block_start(block.checked_add(1)?)?).ok()?;
+        if end >= self.docids.len() {
+            return None;
+        }
+        self.docids.get(end.checked_sub(1)?).copied()
     }
 
     fn peek(&mut self) -> Result<Option<u32>, CorruptPostings> {

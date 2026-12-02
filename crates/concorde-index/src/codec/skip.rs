@@ -1,23 +1,25 @@
-//! The bi-level skip trailer every encoded list ends with.
+//! The bi-level skip trailer a list of more than one block ends with.
 //!
 //! Level 0 has one entry per [`LOGICAL_BLOCK_SIZE`]-posting block; level 1 has one per
 //! [`STRIDE`] level-0 blocks. An entry holds the last docid of the span it covers and the
-//! absolute byte offset where the span starts; with term frequencies it also holds the span's
-//! posting count (written for the layout's sake, never needed to jump: blocks are positional, so
-//! block `b` starts at posting `b × 128`). `advance` binary-searches level 1, then level 0, and
-//! decodes linearly inside the landing block.
+//! absolute byte offset where the span starts (blocks are positional: block `b` starts at
+//! posting `b × 128`). `advance` binary-searches level 1, then level 0, and decodes linearly
+//! inside the landing block.
 //!
 //! ```text
 //! level-0 entries:  block_count × entry
 //! level-1 entries:  ceil(block_count / 32) × entry
 //! block_count:      u32 LE   // = ceil(count / 128); the buffer's final four bytes
-//! entry:            last_docid u32 LE, start_offset u32 LE [, posting_count u32 LE]
+//! entry:            last_docid u32 LE, start_offset u32 LE
 //! ```
 //!
-//! A level-1 entry carries the last docid of its last block, the start offset of its first, and
-//! their summed count. The count trailing the buffer lets a reader size both levels from the end.
+//! A level-1 entry carries the last docid of its last block and the start offset of its first.
+//! The count trailing the buffer lets a reader size both levels from the end.
+//!
+//! A list of one block (at most 128 postings) has no trailer: nothing in it can be jumped to
+//! that a linear decode of at most 128 postings would not reach, and most of an index's lists
+//! are this short, so a trailer there would cost more than their postings.
 
-use super::Layout;
 use crate::block::{LOGICAL_BLOCK_SIZE, block_start, blocks_for};
 use crate::error::{CorruptPostings, EncodeError};
 use alloc::vec::Vec;
@@ -25,22 +27,20 @@ use alloc::vec::Vec;
 /// Level-0 blocks per level-1 entry: `32 × 128 = 4096` postings.
 const STRIDE: usize = 32;
 
+/// Bytes per trailer entry.
+const ENTRY_BYTES: usize = 8;
+
 /// One span of postings as the trailer records it.
 #[derive(Clone, Copy, Debug)]
 struct Span {
     last_docid: u32,
     start_offset: u32,
-    postings: u32,
 }
 
 impl Span {
-    fn write(self, out: &mut Vec<u8>, layout: Layout) {
+    fn write(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.last_docid.to_le_bytes());
         out.extend_from_slice(&self.start_offset.to_le_bytes());
-        match layout {
-            Layout::DocidsOnly => {}
-            Layout::WithTf => out.extend_from_slice(&self.postings.to_le_bytes()),
-        }
     }
 
     /// The spans of `blocks` taken `STRIDE` at a time.
@@ -50,9 +50,6 @@ impl Span {
             Some(Self {
                 last_docid: last.last_docid,
                 start_offset: first.start_offset,
-                postings: stride
-                    .iter()
-                    .fold(0, |sum, block| sum.saturating_add(block.postings)),
             })
         })
     }
@@ -66,6 +63,18 @@ pub(super) struct SkipBuilder {
 }
 
 impl SkipBuilder {
+    /// The builder that encoding a one-block list ending at `last_docid` left before `finish`.
+    pub(super) const fn one_block(last_docid: u32) -> Self {
+        Self {
+            closed: Vec::new(),
+            open: Some(Span {
+                last_docid,
+                // Block 0 starts right after the four-byte header.
+                start_offset: 4,
+            }),
+        }
+    }
+
     /// Records the posting at `position` (0-based), which starts at byte `offset` of the output.
     pub(super) fn posting(
         &mut self,
@@ -79,27 +88,27 @@ impl SkipBuilder {
             self.open = Some(Span {
                 last_docid: docid,
                 start_offset: u32::try_from(offset).map_err(|_| EncodeError::TooLarge)?,
-                postings: 0,
             });
         }
         if let Some(open) = &mut self.open {
             open.last_docid = docid;
-            open.postings = open.postings.saturating_add(1);
         }
         Ok(())
     }
 
-    /// Appends the trailer to `out`, which holds the whole payload.
-    pub(super) fn finish(mut self, out: &mut Vec<u8>, layout: Layout) -> Result<(), EncodeError> {
+    /// Appends the trailer to `out`, which holds the whole payload; a one-block list gets none.
+    pub(super) fn finish(mut self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         self.closed.extend(self.open.take());
         let count = u32::try_from(self.closed.len()).map_err(|_| EncodeError::TooLarge)?;
-        for block in &self.closed {
-            block.write(out, layout);
+        if count > 1 {
+            for block in &self.closed {
+                block.write(out);
+            }
+            for stride in Span::coalesce(&self.closed) {
+                stride.write(out);
+            }
+            out.extend_from_slice(&count.to_le_bytes());
         }
-        for stride in Span::coalesce(&self.closed) {
-            stride.write(out, layout);
-        }
-        out.extend_from_slice(&count.to_le_bytes());
         if u32::try_from(out.len()).is_err() {
             return Err(EncodeError::TooLarge);
         }
@@ -133,23 +142,29 @@ impl Landing {
 }
 
 /// A parsed view of one list's trailer.
+///
+/// A list without a trailer parses as an index of no blocks: it never jumps, and its one block
+/// runs to the end of the list.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SkipIndex {
     level0: usize,
     blocks: usize,
     strides: usize,
-    entry_bytes: usize,
 }
 
 impl SkipIndex {
     /// Parses the trailer of `data`, a list of `count` postings, and returns it with the byte
     /// offset where the payload ends.
-    pub(super) fn parse(
-        data: &[u8],
-        count: u32,
-        layout: Layout,
-    ) -> Result<(Self, usize), CorruptPostings> {
+    pub(super) fn parse(data: &[u8], count: u32) -> Result<(Self, usize), CorruptPostings> {
         let total = data.len();
+        if count <= LOGICAL_BLOCK_SIZE {
+            let none = Self {
+                level0: total,
+                blocks: 0,
+                strides: 0,
+            };
+            return Ok((none, total));
+        }
         let truncated = CorruptPostings::Truncated { len: total };
         let tail = total.checked_sub(4).ok_or(truncated)?;
         let found = read_u32(data, tail).ok_or(truncated)?;
@@ -159,10 +174,9 @@ impl SkipIndex {
         }
         let blocks = usize::try_from(found).map_err(|_| CorruptPostings::TrailerOverlap)?;
         let strides = blocks.div_ceil(STRIDE);
-        let entry_bytes = layout.entry_bytes();
         let level0 = blocks
             .checked_add(strides)
-            .and_then(|entries| entries.checked_mul(entry_bytes))
+            .and_then(|entries| entries.checked_mul(ENTRY_BYTES))
             .and_then(|bytes| tail.checked_sub(bytes))
             .filter(|&start| start >= 4)
             .ok_or(CorruptPostings::TrailerOverlap)?;
@@ -171,7 +185,6 @@ impl SkipIndex {
                 level0,
                 blocks,
                 strides,
-                entry_bytes,
             },
             level0,
         ))
@@ -213,11 +226,9 @@ impl SkipIndex {
         }))
     }
 
-    /// The last docid of entry `index` (level 0, then level 1, contiguous).
-    /// The builder that encoding the list's `count` postings left before `finish`: every block
-    /// but the last closed, the last open. Each block's last docid and start offset come from
-    /// the trailer; its posting count is positional (`LOGICAL_BLOCK_SIZE`, the last block the
-    /// rest), as encoding records it. Also returns the list's last docid.
+    /// The builder that encoding the list left before `finish`: every block but the last closed,
+    /// the last open, each block's last docid and start offset from the trailer. Also returns
+    /// the list's last docid. A list without a trailer has nothing to resume from: `None`.
     ///
     /// Appending keeps the payload unread, so the entries must hold together: block 0 starts
     /// right after the header, starts climb inside the payload, and last docids climb. A list
@@ -225,19 +236,17 @@ impl SkipIndex {
     pub(super) fn resume(
         &self,
         data: &[u8],
-        count: u32,
-    ) -> Result<(SkipBuilder, u32), CorruptPostings> {
+    ) -> Result<Option<(SkipBuilder, u32)>, CorruptPostings> {
+        if self.blocks == 0 {
+            return Ok(None);
+        }
         let corrupt = CorruptPostings::TrailerOverlap;
         let payload_end = u32::try_from(self.level0).map_err(|_| corrupt)?;
         let mut closed: Vec<Span> = Vec::with_capacity(self.blocks);
-        let mut remaining = count;
         for index in 0..self.blocks {
-            let postings = remaining.min(LOGICAL_BLOCK_SIZE);
-            remaining = remaining.saturating_sub(postings);
             let span = Span {
                 last_docid: self.last_docid(data, index).ok_or(corrupt)?,
                 start_offset: self.entry(data, index, 4).ok_or(corrupt)?,
-                postings,
             };
             let holds = closed.last().map_or(span.start_offset == 4, |before| {
                 span.start_offset > before.start_offset && span.last_docid > before.last_docid
@@ -249,15 +258,23 @@ impl SkipIndex {
         }
         let open = closed.pop().ok_or(corrupt)?;
         let last = open.last_docid;
-        Ok((
+        Ok(Some((
             SkipBuilder {
                 closed,
                 open: Some(open),
             },
             last,
-        ))
+        )))
     }
 
+    /// The last docid of level-0 block `block`; `None` for a list without a trailer, whose one
+    /// block runs to the end, or past the last block.
+    pub(super) fn block_end(&self, data: &[u8], block: u32) -> Option<u32> {
+        let block = usize::try_from(block).ok().filter(|&b| b < self.blocks)?;
+        self.last_docid(data, block)
+    }
+
+    /// The last docid of entry `index` (level 0, then level 1, contiguous).
     fn last_docid(&self, data: &[u8], index: usize) -> Option<u32> {
         self.entry(data, index, 0)
     }
@@ -265,7 +282,7 @@ impl SkipIndex {
     /// The word at byte `field` of entry `index`.
     fn entry(&self, data: &[u8], index: usize, field: usize) -> Option<u32> {
         let at = index
-            .checked_mul(self.entry_bytes)?
+            .checked_mul(ENTRY_BYTES)?
             .checked_add(self.level0)?
             .checked_add(field)?;
         read_u32(data, at)
@@ -310,15 +327,14 @@ mod proofs {
         let len: usize = kani::any();
         kani::assume(len <= data.len());
         let count: u32 = kani::any();
-        let layout = if kani::any() {
-            Layout::DocidsOnly
-        } else {
-            Layout::WithTf
-        };
-        if let Ok((index, payload_end)) = SkipIndex::parse(&data[..len], count, layout) {
-            assert!(payload_end >= 4);
-            let entries = (index.blocks + index.strides) * index.entry_bytes;
-            assert!(payload_end + entries + 4 == len);
+        if let Ok((index, payload_end)) = SkipIndex::parse(&data[..len], count) {
+            if index.blocks == 0 {
+                assert!(count <= LOGICAL_BLOCK_SIZE && payload_end == len);
+            } else {
+                assert!(payload_end >= 4);
+                let entries = (index.blocks + index.strides) * ENTRY_BYTES;
+                assert!(payload_end + entries + 4 == len);
+            }
         }
     }
 }

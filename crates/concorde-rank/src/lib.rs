@@ -6,8 +6,8 @@
 //! - [`CollectionStats`] per field: the document count and total length, updated as documents
 //!   are added and removed.
 //! - [`Norms`]: each document's length as one [`FieldNorm`] byte, indexed by docid.
-//! - [`Impacts`] per term: for each docid block the largest tf and smallest norm of the term's
-//!   postings there, built with [`ImpactsBuf`] as postings are written.
+//! - [`Impacts`] per term: for each block of 128 postings the largest tf and smallest norm of
+//!   the term's postings there, built with [`ImpactsBuf`] as postings are written.
 //!
 //! At query time [`Bm25`] turns the statistics into per-norm tables once, and [`Bm25::term`]
 //! makes each term's [`Scorer`](concorde_index::Scorer) for
@@ -31,8 +31,8 @@
 //! let (docids, tfs) = ([0, 1, 2], [2, 1, 5]);
 //! let postings = encode_freq_varint(&docids, &tfs)?;
 //! let mut impacts = ImpactsBuf::new();
-//! for (&docid, &tf) in docids.iter().zip(&tfs) {
-//!     impacts.record(docid, u8::try_from(tf)?, FieldNorm::from_len(lens[docid as usize]));
+//! for (position, (&docid, &tf)) in (0..).zip(docids.iter().zip(&tfs)) {
+//!     impacts.record(position, u8::try_from(tf)?, FieldNorm::from_len(lens[docid as usize]));
 //! }
 //!
 //! // Query time.

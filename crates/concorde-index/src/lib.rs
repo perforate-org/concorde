@@ -9,16 +9,16 @@
 //!
 //! ```
 //! use concorde_index::{
-//!     FreqVarintReader, QueryList, TfParts, TfScorer, docid_block, encode_freq_varint,
-//!     topk_disjunctive,
+//!     FreqVarintReader, QueryList, TfParts, TfScorer, encode_freq_varint, topk_disjunctive,
 //! };
 //!
 //! // Index time: one list per term.
 //! let rust = encode_freq_varint(&[1, 4, 900], &[2, 1, 5])?;
 //! let db = encode_freq_varint(&[4, 7], &[1, 3])?;
 //!
-//! // Bounds per docid block (`docid_block`): the largest contribution any posting there can make.
-//! let rust_bounds = [3, 0, 0, 0, 0, 0, 0, 6];
+//! // Bounds per block of 128 postings (`posting_block`): the largest contribution any posting
+//! // there can make. Each list here is one block.
+//! let rust_bounds = [6];
 //! let db_bounds = [4];
 //!
 //! // Query time: a scorer per term; here a weight and a tf→part table.
@@ -53,7 +53,7 @@ mod posting;
 mod score;
 mod topk;
 
-pub use block::{LOGICAL_BLOCK_SIZE, docid_block};
+pub use block::{LOGICAL_BLOCK_SIZE, posting_block};
 pub use codec::{
     FreqVarintReader, VarintReader, append_freq_varint, append_varint, encode_freq_varint,
     encode_varint,

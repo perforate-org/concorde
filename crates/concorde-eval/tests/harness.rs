@@ -99,7 +99,7 @@ fn evaluates_both_scorings_and_reports_them() {
 fn analyzed(documents: &[Document]) -> Vec<Vec<String>> {
     documents
         .iter()
-        .map(|d| SimpleAnalyzer::new().analyze(d.text()))
+        .map(|d| SimpleAnalyzer::new().analyze(d.text()).unwrap())
         .collect()
 }
 
@@ -119,7 +119,7 @@ fn brute_force(
     k: usize,
     contribution: impl Fn(&str, u32, u32, u32) -> u32,
 ) -> Vec<u32> {
-    let mut terms: Vec<String> = SimpleAnalyzer::new().analyze(query);
+    let mut terms: Vec<String> = SimpleAnalyzer::new().analyze(query).unwrap();
     terms.sort();
     terms.dedup();
     let mut scores: HashMap<u32, u32> = HashMap::new();

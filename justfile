@@ -35,6 +35,14 @@ fetch-datasets *args:
 eval *args:
     cargo run --release -p concorde-eval -- --json target/eval-report.json {{args}} $(find {{datasets}} -mindepth 1 -maxdepth 1 -type d -not -name '.*' | sort)
 
+# The compiled mecab-ipadic 2.7.0 (PyPI `ipadic` 1.0.0) for the `ipadic-*` analyzers of `just eval`.
+ipadic:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p target/ipadic
+    curl -fsSL https://files.pythonhosted.org/packages/source/i/ipadic/ipadic-1.0.0.tar.gz \
+        | tar xz -C target/ipadic --strip-components=3 ipadic-1.0.0/ipadic/dicdir
+
 # Proofs over every input of the decoders (`#[cfg(kani)] mod proofs`). Needs Kani
 # (`cargo install --locked kani-verifier && cargo kani setup`).
 kani:
