@@ -11,6 +11,7 @@ use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, LengthNorms};
 use crate::postings::{Deletions, LiveReader};
 use crate::read::{FieldStats, Segment, TermPostings};
+use crate::source::Source;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use concorde_index::{QueryList, topk_disjunctive_at_least};
@@ -18,13 +19,20 @@ use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, Impacts, Norms};
 use core::cmp::Reverse;
 
 /// One segment as a query sees it: its image and its deleted documents.
-#[derive(Clone, Copy)]
-pub struct View<'s, 'a> {
-    segment: &'s Segment<'a>,
+pub struct View<'s, S> {
+    segment: &'s Segment<S>,
     deleted: &'s dyn Deletions,
 }
 
-impl core::fmt::Debug for View<'_, '_> {
+impl<S> Clone for View<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for View<'_, S> {}
+
+impl<S: core::fmt::Debug> core::fmt::Debug for View<'_, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("View")
             .field("segment", &self.segment)
@@ -32,16 +40,16 @@ impl core::fmt::Debug for View<'_, '_> {
     }
 }
 
-impl<'s, 'a> View<'s, 'a> {
+impl<'s, S> View<'s, S> {
     /// `segment` with `deleted` hidden.
     #[must_use]
-    pub fn new(segment: &'s Segment<'a>, deleted: &'s dyn Deletions) -> Self {
+    pub fn new(segment: &'s Segment<S>, deleted: &'s dyn Deletions) -> Self {
         Self { segment, deleted }
     }
 
     /// The segment.
     #[must_use]
-    pub const fn segment(&self) -> &'s Segment<'a> {
+    pub const fn segment(&self) -> &'s Segment<S> {
         self.segment
     }
 
@@ -93,8 +101,8 @@ impl Found {
 /// # Errors
 ///
 /// [`CorruptSegment`] when a dictionary block, posting list or key block it reads is damaged.
-pub fn search(
-    views: &[View<'_, '_>],
+pub fn search<S: Source>(
+    views: &[View<'_, S>],
     field: FieldId,
     terms: &[&[u8]],
     params: Bm25Params,
@@ -130,8 +138,7 @@ pub fn search(
             found_terms.iter().fold(0u64, |sum, segment| {
                 let df = segment
                     .get(at)
-                    .copied()
-                    .flatten()
+                    .and_then(Option::as_ref)
                     .map_or(0, TermPostings::df);
                 sum.saturating_add(u64::from(df))
             })
@@ -178,7 +185,7 @@ fn params_for(spec: FieldSpec, params: Bm25Params) -> Bm25Params {
 }
 
 /// The field's statistics over every segment, deleted documents included.
-fn collection(views: &[View<'_, '_>], field: FieldId) -> CollectionStats {
+fn collection<S: Source>(views: &[View<'_, S>], field: FieldId) -> CollectionStats {
     views.iter().fold(CollectionStats::default(), |sum, view| {
         let stats = view.segment.field(field).map_or_else(
             || CollectionStats::new(u64::from(view.segment.doc_count()), 0),
@@ -199,18 +206,18 @@ struct Query<'q> {
 impl Query<'_> {
     /// The best `k` live documents of one segment scoring at least `floor`; `postings` are the
     /// query terms' postings there, in query order.
-    fn rank(
+    fn rank<S: Source>(
         &self,
-        view: &View<'_, '_>,
+        view: &View<'_, S>,
         postings: &[Option<TermPostings<'_>>],
         k: usize,
         floor: u32,
     ) -> Result<Vec<concorde_index::Hit>, CorruptSegment> {
         let norms = view.segment.norms(self.field);
-        let present: Vec<(TermPostings<'_>, u64)> = postings
+        let present: Vec<(&TermPostings<'_>, u64)> = postings
             .iter()
             .zip(&self.dfs)
-            .filter_map(|(postings, &df)| postings.map(|postings| (postings, df)))
+            .filter_map(|(postings, &df)| postings.as_ref().map(|postings| (postings, df)))
             .collect();
         let tables: Vec<Cow<'_, [u8]>> = present
             .iter()

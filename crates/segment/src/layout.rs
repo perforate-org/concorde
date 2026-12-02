@@ -30,15 +30,16 @@
 //! - **Lengths.** Per field, each document's analyzed length; norms are the one-byte
 //!   `FieldNorm` of each, for ranking. Lengths stay exact so merges keep exact statistics.
 
-use crate::bytes::{Cursor, put_bytes, put_len, put_varint, section};
+use crate::bytes::{Cursor, put_bytes, put_len, put_varint};
 use crate::error::{BuildError, CorruptSegment};
 use crate::field::{Analyzer, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
 use crate::front::put_front_coded;
+use crate::source::{Source, Span, read_span};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use concorde_index::{LOGICAL_BLOCK_SIZE, Posting, encode_freq_varint, encode_varint};
 use concorde_rank::{FieldNorm, ImpactsBuf};
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
 /// The bytes that start and end every image.
 const MAGIC: [u8; 4] = *b"CSEG";
@@ -52,6 +53,8 @@ const FIELD_BYTES: usize = 35;
 const FOOTER_BYTES: usize = 12;
 /// The size a term block is closed at.
 pub(crate) const TERM_BLOCK_BYTES: usize = 4096;
+/// Bytes the checksum reads at a time (64 KiB).
+const CHECKSUM_CHUNK: usize = 0x1_0000;
 /// Document keys per key block.
 pub(crate) const KEY_BLOCK: usize = 256;
 /// Bytes of the field number that starts every term key.
@@ -364,16 +367,16 @@ pub(crate) fn build_impacts(
 
 /// A field as the image describes it.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FieldEntry<'a> {
+pub(crate) struct FieldEntry {
     spec: FieldSpec,
     with_field: u32,
     total_len: u64,
     terms: u32,
-    norms: &'a [u8],
-    lengths: &'a [u8],
+    norms: Span,
+    lengths: Span,
 }
 
-impl<'a> FieldEntry<'a> {
+impl FieldEntry {
     pub(crate) const fn spec(&self) -> FieldSpec {
         self.spec
     }
@@ -391,49 +394,49 @@ impl<'a> FieldEntry<'a> {
     }
 
     /// Norm bytes by docid; empty when the field keeps none.
-    pub(crate) const fn norms(&self) -> &'a [u8] {
+    pub(crate) const fn norms(&self) -> Span {
         self.norms
     }
 
     /// Lengths by docid, as varints.
-    pub(crate) const fn lengths(&self) -> &'a [u8] {
+    pub(crate) const fn lengths(&self) -> Span {
         self.lengths
     }
 }
 
-/// An image split into its sections, checked to add up but not yet decoded further.
+/// Where an image's sections are, checked to add up but not yet read.
 #[derive(Clone, Debug)]
-pub(crate) struct Layout<'a> {
+pub(crate) struct Layout {
     doc_count: u32,
     term_block_count: u32,
-    fields: Vec<FieldEntry<'a>>,
-    term_index: &'a [u8],
-    term_blocks: &'a [u8],
-    postings: &'a [u8],
-    impacts: &'a [u8],
-    key_index: &'a [u8],
-    keys: &'a [u8],
+    fields: Vec<FieldEntry>,
+    term_index: Span,
+    term_blocks: Span,
+    postings: Span,
+    impacts: Span,
+    key_index: Span,
+    keys: Span,
     /// Every byte the checksum covers.
-    covered: &'a [u8],
+    covered: Span,
     checksum: u64,
 }
 
-impl<'a> Layout<'a> {
-    /// Splits `image` into its sections.
-    pub(crate) fn parse(image: &'a [u8]) -> Result<Self, CorruptSegment> {
-        let body_len = image
-            .len()
+impl Layout {
+    /// Reads the header, field table and footer of the image in `source`.
+    pub(crate) fn parse<S: Source + ?Sized>(source: &S) -> Result<Self, CorruptSegment> {
+        let body_len = source
+            .size()
             .checked_sub(FOOTER_BYTES)
             .ok_or(CorruptSegment::BadMagic)?;
-        let (covered, footer) = image
-            .split_at_checked(body_len)
-            .ok_or(CorruptSegment::BadMagic)?;
-        let mut tail = Cursor::new(footer);
+        let covered = Span::new(0, body_len);
+        let footer = read_span(source, Span::new(body_len, FOOTER_BYTES))?;
+        let mut tail = Cursor::new(&footer);
         let checksum = tail.u64()?;
         if tail.take(MAGIC.len())? != MAGIC {
             return Err(CorruptSegment::BadMagic);
         }
-        let mut header = Cursor::new(covered);
+        let head = read_span(source, covered.sub(0, HEADER_BYTES)?)?;
+        let mut header = Cursor::new(&head);
         if header.take(MAGIC.len())? != MAGIC {
             return Err(CorruptSegment::BadMagic);
         }
@@ -448,18 +451,17 @@ impl<'a> Layout<'a> {
         for len in &mut lens {
             *len = usize::try_from(header.u64()?).map_err(|_| CorruptSegment::Length)?;
         }
+        let table = covered.sub(HEADER_BYTES, field_count.saturating_mul(FIELD_BYTES))?;
+        let table = read_span(source, table)?;
+        let mut table = Cursor::new(&table);
         let raw_fields = (0..field_count)
-            .map(|_| RawField::read(&mut header))
+            .map(|_| RawField::read(&mut table))
             .collect::<Result<Vec<_>, _>>()?;
-        debug_assert_eq!(
-            header.offset(),
-            HEADER_BYTES.saturating_add(field_count.saturating_mul(FIELD_BYTES))
-        );
-        let mut at = header.offset();
-        let mut next = |len: usize| -> Result<&'a [u8], CorruptSegment> {
-            let bytes = section(covered, at, len)?;
+        let mut at = HEADER_BYTES.saturating_add(field_count.saturating_mul(FIELD_BYTES));
+        let mut next = |len: usize| -> Result<Span, CorruptSegment> {
+            let span = covered.sub(at, len)?;
             at = at.checked_add(len).ok_or(CorruptSegment::Length)?;
-            Ok(bytes)
+            Ok(span)
         };
         let [ti, tb, po, im, ki, ke] = lens;
         let (term_index, term_blocks, postings, impacts, key_index, keys) = (
@@ -475,7 +477,7 @@ impl<'a> Layout<'a> {
         for raw in raw_fields {
             let norms = match raw.spec.norms() {
                 LengthNorms::Kept => next(docs)?,
-                LengthNorms::Omitted => &[],
+                LengthNorms::Omitted => Span::default(),
             };
             let lengths = next(raw.lengths_len)?;
             fields.push(FieldEntry {
@@ -526,7 +528,7 @@ impl<'a> Layout<'a> {
     }
 
     /// The entry of `field`, when the image has it.
-    pub(crate) fn field(&self, field: FieldId) -> Option<&FieldEntry<'a>> {
+    pub(crate) fn field(&self, field: FieldId) -> Option<&FieldEntry> {
         let at = self
             .fields
             .binary_search_by_key(&field, |entry| entry.spec.id())
@@ -534,33 +536,48 @@ impl<'a> Layout<'a> {
         self.fields.get(at)
     }
 
-    pub(crate) const fn term_index(&self) -> &'a [u8] {
+    pub(crate) const fn term_index(&self) -> Span {
         self.term_index
     }
 
-    pub(crate) const fn term_blocks(&self) -> &'a [u8] {
+    pub(crate) const fn term_blocks(&self) -> Span {
         self.term_blocks
     }
 
-    pub(crate) const fn postings(&self) -> &'a [u8] {
+    pub(crate) const fn postings(&self) -> Span {
         self.postings
     }
 
-    pub(crate) const fn impacts(&self) -> &'a [u8] {
+    pub(crate) const fn impacts(&self) -> Span {
         self.impacts
     }
 
-    pub(crate) const fn key_index(&self) -> &'a [u8] {
+    pub(crate) const fn key_index(&self) -> Span {
         self.key_index
     }
 
-    pub(crate) const fn keys(&self) -> &'a [u8] {
+    pub(crate) const fn keys(&self) -> Span {
         self.keys
     }
 
-    /// Whether the footer's checksum matches the bytes before it.
-    pub(crate) fn checksum_matches(&self) -> bool {
-        xxh3_64(self.covered) == self.checksum
+    /// Whether the footer's checksum matches the bytes before it, read from `source` a chunk at
+    /// a time.
+    pub(crate) fn checksum_matches<S: Source + ?Sized>(&self, source: &S) -> bool {
+        let mut hasher = Xxh3Default::new();
+        let mut at = 0;
+        while at < self.covered.len() {
+            let len = CHECKSUM_CHUNK.min(self.covered.len().saturating_sub(at));
+            match self
+                .covered
+                .sub(at, len)
+                .and_then(|span| read_span(source, span))
+            {
+                Ok(chunk) => hasher.update(&chunk),
+                Err(_) => return false,
+            }
+            at = at.saturating_add(len);
+        }
+        hasher.digest() == self.checksum
     }
 }
 
@@ -634,9 +651,9 @@ mod tests {
     #[test]
     fn only_lists_longer_than_a_block_store_impacts() {
         let short = draft(1, 128);
-        assert_eq!(Layout::parse(&short).unwrap().impacts(), b"");
+        assert_eq!(Layout::parse(&short).unwrap().impacts().len(), 0);
         let long = draft(1, 129);
-        assert_ne!(Layout::parse(&long).unwrap().impacts(), b"");
+        assert_ne!(Layout::parse(&long).unwrap().impacts().len(), 0);
     }
 
     #[test]
