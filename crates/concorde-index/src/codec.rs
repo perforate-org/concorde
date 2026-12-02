@@ -471,6 +471,18 @@ mod tests {
         fast_path_takes_every_whole_posting::<DocidsOnly>(&encode_varint(&docids).unwrap());
     }
 
+    /// The skip index answers for its own blocks only: past the last there is no level-0 entry,
+    /// even where a level-1 entry follows.
+    #[test]
+    fn the_skip_index_has_no_block_past_its_last() {
+        let docids: Vec<u32> = (0..300).collect();
+        let list = encode_varint(&docids).unwrap();
+        let (skip, _) = SkipIndex::parse(&list, 300).unwrap();
+        assert_eq!(skip.block_end(&list, 1), Some(255));
+        assert_eq!(skip.block_end(&list, 2), Some(299));
+        assert_eq!(skip.block_end(&list, 3), None);
+    }
+
     proptest! {
         #[test]
         fn fast_and_checked_decoding_agree_on_damaged_lists(

@@ -554,3 +554,43 @@ fn check_increasing(reader: &mut impl PostingReader, targets: &[u32]) {
         last = Some(posting.docid());
     }
 }
+
+/// The last docid of each block, `None` from the list's last block on: what
+/// [`PostingReader::block_end`] promises, from the list itself.
+fn model_block_ends(docids: &[u32], block: u32) -> Option<u32> {
+    let next_start = usize::try_from((block + 1) * 128).unwrap();
+    if next_start >= docids.len() {
+        return None;
+    }
+    docids.get(next_start - 1).copied()
+}
+
+/// Every reader reports each block's last docid as the model does, through the last block and
+/// two past it.
+#[test]
+fn block_ends_follow_the_model() {
+    for docids in shapes() {
+        let freq = encode_freq_varint(&docids, &tfs_for(&docids)).unwrap();
+        let plain = encode_varint(&docids).unwrap();
+        let blocks = u32::try_from(docids.len().div_ceil(128)).unwrap();
+        for block in 0..blocks + 2 {
+            let expected = model_block_ends(&docids, block);
+            let len = docids.len();
+            assert_eq!(
+                PlainReader::new(&docids).block_end(block),
+                expected,
+                "plain, {len} postings, block {block}"
+            );
+            assert_eq!(
+                FreqVarintReader::new(&freq).unwrap().block_end(block),
+                expected,
+                "freq, {len} postings, block {block}"
+            );
+            assert_eq!(
+                VarintReader::new(&plain).unwrap().block_end(block),
+                expected,
+                "varint, {len} postings, block {block}"
+            );
+        }
+    }
+}
