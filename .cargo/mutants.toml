@@ -53,4 +53,13 @@ exclude_re = [
     'replace \| with \^ in keys_of',
     # `low_seven` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
     'replace \| with \^ in put_varint',
+    # A stream flushed sooner writes the same bytes at the same offsets: the threshold only
+    # batches the spool's writes.
+    'replace >= with < in Streams::put',
+    # Term blocks are never empty and a saved cursor points inside its block, so a cursor never
+    # reaches `load` at its block's length: either check moves past only the blocks it ends.
+    "replace < with <= in TermReader<'a, S>::load",
+    # A document reader filled again from its cursor reads the same keys and lengths, and one
+    # past its last document reads an empty block: the check only skips the read.
+    "replace \\|\\| with && in DocReader<'a, S>::fill",
 ]

@@ -3,12 +3,15 @@ pub mod concorde_segment
 pub concorde_segment::BuildError::BlockTooLarge
 pub concorde_segment::BuildError::DuplicateKey(alloc::vec::Vec<u8>)
 pub concorde_segment::BuildError::Postings(concorde_index::error::EncodeError)
+pub concorde_segment::BuildError::Spool(concorde_segment::SpoolError)
 pub concorde_segment::BuildError::TooManyDocuments
 pub concorde_segment::BuildError::UnknownField(concorde_segment::FieldId)
 impl core::convert::From<concorde_index::error::EncodeError> for concorde_segment::BuildError
 pub fn concorde_segment::BuildError::from(concorde_index::error::EncodeError) -> Self
 impl core::convert::From<concorde_segment::BuildError> for concorde_segment::MergeError
 pub fn concorde_segment::MergeError::from(concorde_segment::BuildError) -> Self
+impl core::convert::From<concorde_segment::SpoolError> for concorde_segment::BuildError
+pub fn concorde_segment::BuildError::from(concorde_segment::SpoolError) -> Self
 impl core::error::Error for concorde_segment::BuildError
 impl core::fmt::Display for concorde_segment::BuildError
 pub fn concorde_segment::BuildError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -59,8 +62,10 @@ pub fn concorde_segment::ListReader<'_>::peek(&mut self) -> core::result::Result
 pub fn concorde_segment::ListReader<'_>::pos(&self) -> u32
 pub fn concorde_segment::ListReader<'_>::tf(&mut self) -> core::result::Result<core::option::Option<u8>, concorde_index::error::CorruptPostings>
 #[non_exhaustive] pub enum concorde_segment::MergeError
+pub concorde_segment::MergeError::BadState(concorde_segment::CorruptSegment)
 pub concorde_segment::MergeError::Build(concorde_segment::BuildError)
 pub concorde_segment::MergeError::Corrupt(concorde_segment::CorruptSegment)
+pub concorde_segment::MergeError::InputsChanged
 pub concorde_segment::MergeError::NoInputs
 pub concorde_segment::MergeError::SchemaMismatch
 impl core::convert::From<concorde_segment::BuildError> for concorde_segment::MergeError
@@ -70,6 +75,9 @@ pub fn concorde_segment::MergeError::from(concorde_segment::CorruptSegment) -> S
 impl core::error::Error for concorde_segment::MergeError
 impl core::fmt::Display for concorde_segment::MergeError
 pub fn concorde_segment::MergeError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum concorde_segment::Progress
+pub concorde_segment::Progress::Done(u64)
+pub concorde_segment::Progress::Running
 pub struct concorde_segment::Analyzer
 impl concorde_segment::Analyzer
 pub const fn concorde_segment::Analyzer::new(u32, u32) -> Self
@@ -147,6 +155,12 @@ pub fn concorde_segment::Key::hash<H: core::hash::Hasher>(&self, &mut H)
 impl core::ops::deref::Deref for concorde_segment::Key
 pub type concorde_segment::Key::Target = [u8]
 pub fn concorde_segment::Key::deref(&self) -> &[u8]
+pub struct concorde_segment::Merge
+impl concorde_segment::Merge
+pub fn concorde_segment::Merge::from_state(&[u8]) -> core::result::Result<Self, concorde_segment::MergeError>
+pub fn concorde_segment::Merge::new<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>]) -> core::result::Result<Self, concorde_segment::MergeError>
+pub fn concorde_segment::Merge::state(&self) -> alloc::vec::Vec<u8>
+pub fn concorde_segment::Merge::step<S: concorde_segment::Source, P: concorde_segment::Spool + ?core::marker::Sized>(&mut self, &[concorde_segment::View<'_, S>], &mut P, impl core::ops::function::FnMut() -> bool) -> core::result::Result<concorde_segment::Progress, concorde_segment::MergeError>
 pub struct concorde_segment::Schema
 impl concorde_segment::Schema
 pub fn concorde_segment::Schema::fields(&self) -> &[concorde_segment::FieldSpec]
@@ -172,6 +186,18 @@ pub fn concorde_segment::SegmentWriter::finish(self) -> core::result::Result<all
 pub fn concorde_segment::SegmentWriter::is_empty(&self) -> bool
 pub fn concorde_segment::SegmentWriter::len(&self) -> usize
 pub const fn concorde_segment::SegmentWriter::new(concorde_segment::Schema) -> Self
+#[non_exhaustive] pub struct concorde_segment::SpoolError
+impl concorde_segment::SpoolError
+pub const fn concorde_segment::SpoolError::new() -> Self
+impl core::convert::From<concorde_segment::SpoolError> for concorde_segment::BuildError
+pub fn concorde_segment::BuildError::from(concorde_segment::SpoolError) -> Self
+impl core::error::Error for concorde_segment::SpoolError
+impl core::fmt::Display for concorde_segment::SpoolError
+pub fn concorde_segment::SpoolError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct concorde_segment::Stream(_)
+impl concorde_segment::Stream
+pub const concorde_segment::Stream::IMAGE: Self
+pub const fn concorde_segment::Stream::get(self) -> u32
 pub struct concorde_segment::TermPostings<'s>
 impl concorde_segment::TermPostings<'_>
 pub const fn concorde_segment::TermPostings<'_>::df(&self) -> u32
@@ -205,5 +231,8 @@ pub fn alloc::vec::Vec<u8>::size(&self) -> usize
 impl<S: concorde_segment::Source + ?core::marker::Sized> concorde_segment::Source for &S
 pub fn &S::read(&self, usize, usize) -> alloc::borrow::Cow<'_, [u8]>
 pub fn &S::size(&self) -> usize
+pub trait concorde_segment::Spool
+pub fn concorde_segment::Spool::read(&self, concorde_segment::Stream, u64, usize) -> alloc::borrow::Cow<'_, [u8]>
+pub fn concorde_segment::Spool::write(&mut self, concorde_segment::Stream, u64, &[u8]) -> core::result::Result<(), concorde_segment::SpoolError>
 pub fn concorde_segment::merge<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_segment::MergeError>
 pub fn concorde_segment::search<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &[&[u8]], concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::CorruptSegment>

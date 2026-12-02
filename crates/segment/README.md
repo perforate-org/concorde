@@ -30,12 +30,23 @@ store or a few cells. Gleaph's text canister and OleaphDB use the same images.
 - `merge` writes the live documents of several segments as one. The result is byte for byte the
   image `SegmentWriter` writes for those documents; when two inputs hold a live document with the
   same key, the newer input's wins.
+- `Merge` does the same a step at a time, for hosts that bound the work of one call (an Internet
+  Computer message) or must survive a restart in the middle. It writes to a `Spool` (the image
+  and a few scratch streams, each growing at its end), stops whenever the caller's `go_on` says
+  so, and between steps is a small `state()` (cursors per input, stream lengths, statistics, the
+  open key and dictionary blocks) that `Merge::from_state` takes up again. Nothing it decides
+  depends on where it was stopped, so the image is the same however the work was split, and a
+  step replayed after a crash overwrites its own bytes. A step handles a term's postings whole.
+  The inputs and their deletions must not change during a merge: deletions made meanwhile are the
+  caller's to apply to the output, by key.
 
 Fields carry options: frequencies can be omitted (docid-only lists), and norms can be omitted
 (BM25 with `b = 0`). An option bit this version does not know (positions, reserved for phrase
 queries) makes an image unreadable rather than misread.
 
-The byte layout is documented in `src/layout.rs` (`cargo doc --document-private-items`).
+The byte layout is documented in `src/layout.rs` (`cargo doc --document-private-items`). Sections
+come in the order a writer produces them, with the header after them, so a merge streams the keys
+and the postings straight to their place; the checksum chains `xxh3-64` over 64 KiB chunks.
 
 Library code never panics: a damaged image is a `CorruptSegment` at the read that meets it. The
 crate is `no_std` + `alloc`.

@@ -50,6 +50,12 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(low_seven(value));
 }
 
+/// The bytes `value` takes as LEB128.
+pub(crate) fn varint_len(value: u64) -> usize {
+    let bits = u64::BITS.saturating_sub(value.leading_zeros());
+    usize::try_from(bits.div_ceil(7).max(1)).unwrap_or(MAX_VARINT)
+}
+
 /// The low seven bits of `value`.
 fn low_seven(value: u64) -> u8 {
     u8::try_from(value & 0x7f).unwrap_or(0)
@@ -239,6 +245,11 @@ mod tests {
             Cursor::new(&[0x80]).varint(),
             Err(CorruptSegment::Truncated { offset: 1 })
         );
+        for value in [0, 1, 127, 128, 16_383, 16_384, u64::MAX] {
+            let mut out = Vec::new();
+            put_varint(&mut out, value);
+            assert_eq!(varint_len(value), out.len());
+        }
         let mut big = Vec::new();
         put_varint(&mut big, u64::from(u32::MAX) + 1);
         assert!(Cursor::new(&big).varint_u32().is_err());
