@@ -16,21 +16,20 @@
 //! when the caller stops it: the image is the same however the work is split into steps, and the
 //! same as [`SegmentWriter`](crate::SegmentWriter) writes for the surviving documents.
 
-use crate::blocks::TermLists;
-use crate::bytes::{Cursor, compare, put_len, put_varint, varint_len};
+mod docs;
+mod terms;
+
+use crate::bytes::{Cursor, compare, put_len, put_varint};
 use crate::error::{CorruptSegment, MergeError};
-use crate::field::{FieldId, FieldSpec};
-use crate::layout::KEY_BLOCK;
 use crate::read::Segment;
 use crate::search::View;
-use crate::source::Source;
-use crate::source::Spool;
+use crate::source::{Source, Spool};
 use crate::write::MemorySpool;
 use crate::write::build::{Assembly, DocStage, Pace, TermStage};
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use concorde_index::Posting;
+use docs::{DocCursor, merge_docs};
+use terms::{Remap, TermCursor, merge_terms};
 
 /// The bytes that start a saved merge state.
 const STATE_MAGIC: [u8; 4] = *b"CMRG";
@@ -113,53 +112,6 @@ enum Phase {
     Done(u64),
 }
 
-/// An input's next document, and where its lengths start in each field.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DocCursor {
-    next: u32,
-    /// By schema position: bytes into the field's lengths.
-    lengths: Vec<u64>,
-}
-
-impl DocCursor {
-    fn encode(&self, out: &mut Vec<u8>) {
-        put_varint(out, u64::from(self.next));
-        self.lengths
-            .iter()
-            .for_each(|&offset| put_varint(out, offset));
-    }
-
-    fn decode(cursor: &mut Cursor<'_>, fields: usize) -> Result<Self, CorruptSegment> {
-        Ok(Self {
-            next: cursor.varint_u32()?,
-            lengths: (0..fields)
-                .map(|_| cursor.varint())
-                .collect::<Result<Vec<_>, _>>()?,
-        })
-    }
-}
-
-/// An input's next term: its dictionary block, and its entry in the block.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TermCursor {
-    block: usize,
-    entry: usize,
-}
-
-impl TermCursor {
-    fn encode(self, out: &mut Vec<u8>) {
-        put_len(out, self.block);
-        put_len(out, self.entry);
-    }
-
-    fn decode(cursor: &mut Cursor<'_>) -> Result<Self, CorruptSegment> {
-        Ok(Self {
-            block: cursor.len()?,
-            entry: cursor.len()?,
-        })
-    }
-}
-
 /// What a step works with: the inputs, the spool, and how long it may go on.
 struct Work<'a, 'v, S, P: ?Sized, F> {
     inputs: &'a [View<'v, S>],
@@ -240,13 +192,7 @@ impl Merge {
                 .collect(),
             phase: Phase::Docs {
                 stage: DocStage::new(schema),
-                cursors: alloc::vec![
-                    DocCursor {
-                        next: 0,
-                        lengths: alloc::vec![0; fields],
-                    };
-                    inputs.len()
-                ],
+                cursors: alloc::vec![DocCursor::start(fields); inputs.len()],
             },
             remap: None,
         })
@@ -402,119 +348,6 @@ impl Merge {
     }
 }
 
-/// Merges documents until the inputs run out (true) or `pace` says to stop (false).
-fn merge_docs<S: Source, P: Spool + ?Sized, F: FnMut() -> bool>(
-    stage: &mut DocStage,
-    cursors: &mut [DocCursor],
-    work: &mut Work<'_, '_, S, P, F>,
-) -> Result<bool, MergeError> {
-    let inputs = work.inputs;
-    let fields: Vec<FieldId> = stage
-        .schema()
-        .fields()
-        .iter()
-        .map(|spec| spec.id())
-        .collect();
-    let mut readers: Vec<DocReader<'_, S>> = inputs
-        .iter()
-        .zip(cursors.iter())
-        .map(|(view, cursor)| DocReader::new(view.segment(), cursor.clone(), &fields))
-        .collect();
-    let finished = loop {
-        for reader in &mut readers {
-            reader.fill()?;
-        }
-        let tied = tied_at_least(&readers, DocReader::head);
-        if tied.is_empty() {
-            break true;
-        }
-        // The newest input's live document wins; the others are dropped.
-        let mut kept = None;
-        for &at in &tied {
-            let (Some(reader), Some(view)) = (readers.get_mut(at), inputs.get(at)) else {
-                continue;
-            };
-            let doc = reader.pop().ok_or(CorruptSegment::Length)?;
-            if !view.is_deleted(doc.docid) {
-                kept = Some((at, doc));
-            }
-        }
-        if let Some((at, doc)) = kept {
-            let _docid = stage.add(work.spool, &doc.key, &doc.lengths)?;
-            stage.add_origin(work.spool, at, doc.docid)?;
-        }
-        let spent = u32::try_from(tied.len())
-            .unwrap_or(u32::MAX)
-            .saturating_mul(Pace::<F>::DOCUMENT);
-        if !work.pace.spend(spent) {
-            break false;
-        }
-    };
-    for (cursor, reader) in cursors.iter_mut().zip(readers) {
-        *cursor = reader.cursor;
-    }
-    Ok(finished)
-}
-
-/// Merges terms until the inputs run out (true) or `pace` says to stop (false).
-fn merge_terms<S: Source, P: Spool + ?Sized, F: FnMut() -> bool>(
-    stage: &mut TermStage,
-    cursors: &mut [TermCursor],
-    remap: &Remap,
-    work: &mut Work<'_, '_, S, P, F>,
-) -> Result<bool, MergeError> {
-    let mut readers = work
-        .inputs
-        .iter()
-        .zip(cursors.iter())
-        .map(|(view, &cursor)| TermReader::new(view.segment(), cursor))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut postings: Vec<Posting> = Vec::new();
-    let finished = loop {
-        let tied = tied_at_least(&readers, TermReader::head);
-        let Some(key) = tied
-            .first()
-            .and_then(|&at| readers.get(at))
-            .and_then(TermReader::head)
-            .map(<[u8]>::to_vec)
-        else {
-            break true;
-        };
-        postings.clear();
-        let mut read = 0u32;
-        for &at in &tied {
-            let Some(reader) = readers.get_mut(at) else {
-                continue;
-            };
-            let list = reader.postings()?;
-            read = read.saturating_add(u32::try_from(list.len()).unwrap_or(u32::MAX));
-            postings.extend(list.iter().filter_map(|posting| {
-                remap
-                    .get(at, posting.docid())
-                    .map(|new| Posting::new(new, posting.tf()))
-            }));
-            reader.advance()?;
-        }
-        // Each input's docids keep their order; inputs interleave.
-        if tied.len() > 1 {
-            postings.sort_unstable_by_key(|posting| posting.docid());
-        }
-        if !postings.is_empty() {
-            stage.push(work.spool, &key, &postings)?;
-        }
-        if !work
-            .pace
-            .spend(read.saturating_mul(Pace::<F>::POSTING).max(1))
-        {
-            break false;
-        }
-    };
-    for (cursor, reader) in cursors.iter_mut().zip(readers) {
-        *cursor = reader.cursor;
-    }
-    Ok(finished)
-}
-
 /// The positions of the readers whose head is the least of all heads, in input order.
 fn tied_at_least<R>(readers: &[R], head: impl Fn(&R) -> Option<&[u8]>) -> Vec<usize> {
     let Some(least) = readers
@@ -530,179 +363,4 @@ fn tied_at_least<R>(readers: &[R], head: impl Fn(&R) -> Option<&[u8]>) -> Vec<us
         .filter(|(_, reader)| head(reader).is_some_and(|key| key == least))
         .map(|(at, _)| at)
         .collect()
-}
-
-/// A document taken from an input.
-struct Doc {
-    docid: u32,
-    key: Vec<u8>,
-    /// By schema position.
-    lengths: Vec<u32>,
-}
-
-/// An input's documents from its cursor on, a key block at a time.
-struct DocReader<'a, S> {
-    segment: &'a Segment<S>,
-    fields: &'a [FieldId],
-    cursor: DocCursor,
-    /// The keys from the cursor's document on, to the end of its key block.
-    keys: VecDeque<Vec<u8>>,
-    /// Their lengths, a document's fields after one another.
-    lengths: VecDeque<u32>,
-}
-
-impl<'a, S: Source> DocReader<'a, S> {
-    const fn new(segment: &'a Segment<S>, cursor: DocCursor, fields: &'a [FieldId]) -> Self {
-        Self {
-            segment,
-            fields,
-            cursor,
-            keys: VecDeque::new(),
-            lengths: VecDeque::new(),
-        }
-    }
-
-    /// Reads the cursor's key block when nothing of it is left and documents are.
-    fn fill(&mut self) -> Result<(), CorruptSegment> {
-        if !self.keys.is_empty() || self.cursor.next >= self.segment.doc_count() {
-            return Ok(());
-        }
-        let next = usize::try_from(self.cursor.next).map_err(|_| CorruptSegment::Length)?;
-        let (block, within) = (
-            next.checked_div(KEY_BLOCK).unwrap_or(0),
-            next.checked_rem(KEY_BLOCK).unwrap_or(0),
-        );
-        let keys = self.segment.key_block(block)?;
-        self.keys = keys.into_iter().skip(within).collect();
-        let count = self.keys.len();
-        let mut columns = Vec::with_capacity(self.fields.len());
-        for (&field, &offset) in self.fields.iter().zip(&self.cursor.lengths) {
-            let offset = usize::try_from(offset).map_err(|_| CorruptSegment::Length)?;
-            let (column, _) = self.segment.lengths_at(field, offset, count)?;
-            if column.len() != count {
-                return Err(CorruptSegment::Length);
-            }
-            columns.push(column);
-        }
-        self.lengths = (0..count)
-            .flat_map(|doc| columns.iter().map(move |column| column.get(doc).copied()))
-            .map(|len| len.ok_or(CorruptSegment::Length))
-            .collect::<Result<_, _>>()?;
-        Ok(())
-    }
-
-    /// The key of the cursor's document, once filled.
-    fn head(&self) -> Option<&[u8]> {
-        self.keys.front().map(Vec::as_slice)
-    }
-
-    /// Takes the cursor's document and moves on.
-    fn pop(&mut self) -> Option<Doc> {
-        let key = self.keys.pop_front()?;
-        let lengths: Vec<u32> = (0..self.fields.len())
-            .map(|_| self.lengths.pop_front().unwrap_or(0))
-            .collect();
-        for (offset, &len) in self.cursor.lengths.iter_mut().zip(&lengths) {
-            *offset = offset.saturating_add(u64::try_from(varint_len(u64::from(len))).unwrap_or(0));
-        }
-        let docid = self.cursor.next;
-        self.cursor.next = docid.saturating_add(1);
-        Some(Doc {
-            docid,
-            key,
-            lengths,
-        })
-    }
-}
-
-/// An input's terms from its cursor on, a dictionary block at a time.
-struct TermReader<'a, S> {
-    segment: &'a Segment<S>,
-    cursor: TermCursor,
-    /// The cursor's block.
-    entries: Vec<(Vec<u8>, FieldSpec, TermLists)>,
-}
-
-impl<'a, S: Source> TermReader<'a, S> {
-    fn new(segment: &'a Segment<S>, cursor: TermCursor) -> Result<Self, CorruptSegment> {
-        let mut reader = Self {
-            segment,
-            cursor,
-            entries: Vec::new(),
-        };
-        reader.load()?;
-        Ok(reader)
-    }
-
-    /// Reads the cursor's block, moving past blocks that end before its entry.
-    fn load(&mut self) -> Result<(), CorruptSegment> {
-        self.entries.clear();
-        while self.cursor.block < self.segment.term_block_count() {
-            self.entries = self.segment.term_entries(self.cursor.block)?;
-            if self.cursor.entry < self.entries.len() {
-                return Ok(());
-            }
-            self.cursor = TermCursor {
-                block: self.cursor.block.saturating_add(1),
-                entry: 0,
-            };
-        }
-        self.entries.clear();
-        Ok(())
-    }
-
-    /// The cursor's term key, or `None` past the last.
-    fn head(&self) -> Option<&[u8]> {
-        self.entries
-            .get(self.cursor.entry)
-            .map(|(key, _, _)| key.as_slice())
-    }
-
-    /// The cursor's postings.
-    fn postings(&self) -> Result<Vec<Posting>, CorruptSegment> {
-        let Some(&(_, spec, lists)) = self.entries.get(self.cursor.entry) else {
-            return Ok(Vec::new());
-        };
-        self.segment.postings_of(lists, spec)?.postings()
-    }
-
-    /// Moves to the next term.
-    fn advance(&mut self) -> Result<(), CorruptSegment> {
-        self.cursor.entry = self.cursor.entry.saturating_add(1);
-        if self.cursor.entry < self.entries.len() {
-            return Ok(());
-        }
-        self.cursor = TermCursor {
-            block: self.cursor.block.saturating_add(1),
-            entry: 0,
-        };
-        self.load()
-    }
-}
-
-/// Each input's docids in the merged segment, `None` for a dropped document.
-#[derive(Clone, Debug)]
-struct Remap(Vec<Vec<Option<u32>>>);
-
-impl Remap {
-    /// The renumbering `origins` (by new docid, the input and old docid) records.
-    fn new(origins: &[(usize, u32)], inputs: &[Fingerprint]) -> Result<Self, MergeError> {
-        let mut remap: Vec<Vec<Option<u32>>> = inputs
-            .iter()
-            .map(|input| alloc::vec![None; usize::try_from(input.docs).unwrap_or(0)])
-            .collect();
-        for (new, &(input, old)) in (0u32..).zip(origins) {
-            let slot = remap
-                .get_mut(input)
-                .and_then(|docs| docs.get_mut(usize::try_from(old).ok()?))
-                .ok_or(MergeError::BadState(CorruptSegment::Order))?;
-            *slot = Some(new);
-        }
-        Ok(Self(remap))
-    }
-
-    fn get(&self, input: usize, old: u32) -> Option<u32> {
-        let old = usize::try_from(old).ok()?;
-        self.0.get(input)?.get(old).copied().flatten()
-    }
 }
