@@ -1,0 +1,567 @@
+//! Segments against a model: documents written, read back, merged and searched must agree with
+//! the documents themselves, and damaged images must be errors, never panics.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used,
+    reason = "test helpers over small known inputs; a broken helper should fail the test"
+)]
+
+use concorde_index::Posting;
+use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, Norms};
+use concorde_segment::{
+    Analyzer, BuildError, CorruptSegment, DeletedDocs, Document, FieldId, FieldSpec, Frequencies,
+    LengthNorms, MergeError, Schema, Segment, SegmentWriter, View, merge, search,
+};
+use proptest::prelude::*;
+extern crate alloc;
+
+use alloc::collections::{BTreeMap, BTreeSet};
+
+const BODY: FieldId = FieldId::new(0);
+const TAGS: FieldId = FieldId::new(7);
+
+fn schema() -> Schema {
+    Schema::new([
+        FieldSpec::new(BODY, Analyzer::new(1, 1)),
+        FieldSpec::new(TAGS, Analyzer::new(2, 3))
+            .with_frequencies(Frequencies::Omitted)
+            .with_norms(LengthNorms::Omitted),
+    ])
+    .unwrap()
+}
+
+/// A document of the model: its key and the units of each field.
+#[derive(Clone, Debug)]
+struct Doc {
+    key: Vec<u8>,
+    body: Vec<String>,
+    tags: Vec<String>,
+}
+
+impl Doc {
+    fn document(&self) -> Document {
+        let mut document = Document::new(self.key.clone());
+        document.add(BODY, &self.body);
+        document.add(TAGS, &self.tags);
+        document
+    }
+
+    fn units(&self, field: FieldId) -> &[String] {
+        if field == BODY {
+            &self.body
+        } else {
+            &self.tags
+        }
+    }
+
+    /// The frequency the segment stores: capped at 255, and 1 for a field without frequencies.
+    fn stored_tf(&self, field: FieldId, term: &str) -> u8 {
+        if field == BODY {
+            u8::try_from(self.tf(field, term).min(255)).unwrap()
+        } else {
+            1
+        }
+    }
+
+    fn tf(&self, field: FieldId, term: &str) -> u32 {
+        let count = self
+            .units(field)
+            .iter()
+            .filter(|unit| *unit == term)
+            .count();
+        u32::try_from(count).unwrap()
+    }
+}
+
+fn wide(n: u32) -> usize {
+    usize::try_from(n).unwrap()
+}
+
+fn long(n: usize) -> u64 {
+    u64::try_from(n).unwrap()
+}
+
+fn write(docs: &[Doc]) -> Vec<u8> {
+    let mut writer = SegmentWriter::new(schema());
+    for doc in docs {
+        writer.add(doc.document()).unwrap();
+    }
+    writer.finish().unwrap()
+}
+
+/// Docs sorted by key: the segment's docid order.
+fn sorted(docs: &[Doc]) -> Vec<Doc> {
+    let mut docs = docs.to_vec();
+    docs.sort_by(|a, b| a.key.cmp(&b.key));
+    docs
+}
+
+fn doc_strategy(keys: u32, vocab: usize) -> impl Strategy<Value = Doc> {
+    let words = proptest::collection::vec(0..vocab, 0..12);
+    (0..keys, words.clone(), words).prop_map(|(key, body, tags)| Doc {
+        key: format!("doc/{key}").into_bytes(),
+        body: body.into_iter().map(|w| format!("w{w}")).collect(),
+        tags: tags.into_iter().map(|w| format!("t{w}")).collect(),
+    })
+}
+
+/// Documents with distinct keys.
+fn docs_strategy(keys: u32, vocab: usize, max: usize) -> impl Strategy<Value = Vec<Doc>> {
+    proptest::collection::vec(doc_strategy(keys, vocab), 0..max).prop_map(|docs| {
+        let mut seen = BTreeSet::new();
+        docs.into_iter()
+            .filter(|d| seen.insert(d.key.clone()))
+            .collect()
+    })
+}
+
+/// Checks everything the segment says about `docs` against `docs`.
+fn assert_reads_back(image: &[u8], docs: &[Doc]) {
+    let segment = Segment::open(image).unwrap();
+    segment.verify().unwrap();
+    let docs = sorted(docs);
+    assert_eq!(wide(segment.doc_count()), docs.len());
+    assert_eq!(segment.schema(), schema());
+    for (docid, doc) in (0u32..).zip(&docs) {
+        assert_eq!(
+            segment.key(docid).unwrap().as_deref(),
+            Some(doc.key.as_slice())
+        );
+        assert_eq!(segment.docid(&doc.key).unwrap(), Some(docid));
+    }
+    assert_eq!(
+        segment.key(u32::try_from(docs.len()).unwrap()).unwrap(),
+        None
+    );
+    assert_eq!(segment.docid(b"doc/").unwrap(), None);
+    assert_eq!(segment.docid(b"zzz").unwrap(), None);
+    for field in [BODY, TAGS] {
+        let lengths: Vec<u32> = docs
+            .iter()
+            .map(|d| u32::try_from(d.units(field).len()).unwrap())
+            .collect();
+        assert_eq!(segment.lengths(field).unwrap(), lengths);
+        let stats = segment.field(field).unwrap();
+        let total: u64 = lengths.iter().map(|&l| u64::from(l)).sum();
+        assert_eq!(
+            stats.collection(),
+            CollectionStats::new(long(docs.len()), total)
+        );
+        assert_eq!(
+            wide(stats.with_field()),
+            lengths.iter().filter(|&&l| l > 0).count()
+        );
+        let vocabulary: BTreeSet<&String> = docs.iter().flat_map(|d| d.units(field)).collect();
+        assert_eq!(wide(stats.terms()), vocabulary.len());
+        for term in vocabulary {
+            let expected: Vec<Posting> = (0u32..)
+                .zip(&docs)
+                .filter(|(_, d)| d.tf(field, term) > 0)
+                .map(|(docid, d)| Posting::new(docid, d.stored_tf(field, term)))
+                .collect();
+            let postings = segment.term(field, term.as_bytes()).unwrap().unwrap();
+            assert_eq!(wide(postings.df()), expected.len());
+            assert_eq!(postings.postings().unwrap(), expected, "{term}");
+        }
+        assert!(segment.term(field, b"absent").unwrap().is_none());
+    }
+    assert!(segment.field(FieldId::new(3)).is_none());
+    assert!(segment.term(FieldId::new(3), b"w1").unwrap().is_none());
+}
+
+/// Every live document matching any of `terms`, scored exhaustively from the model, best first.
+fn oracle(
+    segments: &[(Vec<Doc>, BTreeSet<Vec<u8>>)],
+    field: FieldId,
+    terms: &[&str],
+    k: usize,
+) -> Vec<(u32, Vec<u8>)> {
+    let docs: Vec<&Doc> = segments.iter().flat_map(|(docs, _)| docs).collect();
+    let total: u64 = docs.iter().map(|d| long(d.units(field).len())).sum();
+    let params = if field == BODY {
+        Bm25Params::default()
+    } else {
+        Bm25Params::new(Bm25Params::default().k1(), B::from_thousandths(0).unwrap())
+    };
+    let bm25 = Bm25::new(params, CollectionStats::new(long(docs.len()), total));
+    let empty = Impacts::new(&[]).unwrap();
+    let mut ranked = Vec::new();
+    for (segment, deleted) in segments {
+        let segment = sorted(segment);
+        let norms: Vec<u8> = segment
+            .iter()
+            .map(|d| FieldNorm::from_len(u32::try_from(d.units(field).len()).unwrap()).to_byte())
+            .collect();
+        for (docid, doc) in (0u32..).zip(&segment) {
+            if deleted.contains(&doc.key) || terms.iter().all(|t| doc.tf(field, t) == 0) {
+                continue;
+            }
+            let score = terms
+                .iter()
+                .filter(|term| doc.tf(field, term) > 0)
+                .map(|term| {
+                    let df = long(docs.iter().filter(|d| d.tf(field, term) > 0).count());
+                    let scorer = bm25.term(df, Norms::new(&norms), empty);
+                    let posting = Posting::new(docid, doc.stored_tf(field, term));
+                    concorde_index::Scorer::score(&scorer, posting)
+                })
+                .fold(0u32, u32::saturating_add);
+            ranked.push((score, doc.key.clone()));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    ranked.truncate(k);
+    ranked
+}
+
+#[test]
+fn large_segments_span_blocks_and_store_impacts() {
+    // 600 documents: three key blocks; a term in every document: a list of five posting
+    // blocks with a stored impact table; long terms: many dictionary blocks.
+    let docs: Vec<Doc> = (0..600)
+        .map(|n| Doc {
+            key: format!("k{n:05}").into_bytes(),
+            body: (0..=(n % 7))
+                .map(|i| {
+                    if i == 0 {
+                        "common".to_owned()
+                    } else {
+                        format!("{:0>40}", n * 7 + i)
+                    }
+                })
+                .collect(),
+            tags: vec![format!("t{}", n % 3)],
+        })
+        .collect();
+    let image = write(&docs);
+    assert_reads_back(&image, &docs);
+    let segment = Segment::open(&image).unwrap();
+    let none = DeletedDocs::new();
+    let hits = search(
+        &[View::new(&segment, &none)],
+        BODY,
+        &[b"common"],
+        Bm25Params::default(),
+        3,
+    )
+    .unwrap();
+    // The shortest documents (one unit) rank first, ties by key.
+    let keys: Vec<&[u8]> = hits.iter().map(concorde_segment::Found::key).collect();
+    assert_eq!(keys, [&b"k00000"[..], b"k00007", b"k00014"]);
+}
+
+#[test]
+fn writer_and_schema_errors() {
+    let mut writer = SegmentWriter::new(schema());
+    assert!(writer.is_empty());
+    writer.add(Document::new(*b"a")).unwrap();
+    assert!(!writer.is_empty());
+    writer.add(Document::new(*b"c")).unwrap();
+    assert_eq!(writer.len(), 2);
+    assert_eq!(
+        writer.add(Document::new(*b"a")),
+        Err(BuildError::DuplicateKey(b"a".to_vec()))
+    );
+    let mut stray = Document::new(*b"b");
+    stray.add(FieldId::new(9), ["x"]);
+    assert_eq!(
+        writer.add(stray),
+        Err(BuildError::UnknownField(FieldId::new(9)))
+    );
+    let image = writer.finish().unwrap();
+    let empty = |key: &[u8]| Doc {
+        key: key.to_vec(),
+        body: vec![],
+        tags: vec![],
+    };
+    assert_reads_back(&image, &[empty(b"a"), empty(b"c")]);
+    assert_eq!(merge(&[]), Err(MergeError::NoInputs));
+    let other =
+        SegmentWriter::new(Schema::new([FieldSpec::new(BODY, Analyzer::new(1, 2))]).unwrap())
+            .finish()
+            .unwrap();
+    let (a, b) = (
+        Segment::open(&image).unwrap(),
+        Segment::open(&other).unwrap(),
+    );
+    let none = DeletedDocs::new();
+    assert_eq!(
+        merge(&[View::new(&a, &none), View::new(&b, &none)]),
+        Err(MergeError::SchemaMismatch)
+    );
+}
+
+/// `image` with the first occurrence of `from` replaced by `to`.
+fn patched(image: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = image
+        .windows(from.len())
+        .position(|window| window == from)
+        .unwrap();
+    let mut out = image.to_vec();
+    out.get_mut(at..at + to.len()).unwrap().copy_from_slice(to);
+    out
+}
+
+#[test]
+fn out_of_order_entries_are_errors() {
+    let docs = [
+        Doc {
+            key: b"kq1".to_vec(),
+            body: vec!["zx1".into()],
+            tags: vec![],
+        },
+        Doc {
+            key: b"kq2".to_vec(),
+            body: vec!["zx2".into()],
+            tags: vec![],
+        },
+    ];
+    let image = write(&docs);
+    // The second key, front-coded as "shares 2, then `2`", repeats the first.
+    let keys = patched(&image, &[2, 1, b'2'], &[2, 1, b'1']);
+    let segment = Segment::open(&keys).unwrap();
+    assert_eq!(segment.key(1), Err(CorruptSegment::Order));
+    assert_eq!(segment.docid(b"kq2"), Err(CorruptSegment::Order));
+    // A key sharing more than the previous key holds.
+    let shared = patched(&image, &[2, 1, b'2'], &[9, 1, b'2']);
+    assert_eq!(
+        Segment::open(&shared).unwrap().key(1),
+        Err(CorruptSegment::Order)
+    );
+    // The same for the second term: field 0's key "\0\0zx2" shares four bytes.
+    let terms = patched(&image, &[4, 1, b'2'], &[4, 1, b'1']);
+    let segment = Segment::open(&terms).unwrap();
+    assert_eq!(
+        segment.term(BODY, b"zx2").unwrap_err(),
+        CorruptSegment::Order
+    );
+    let shared = patched(&image, &[4, 1, b'2'], &[9, 1, b'2']);
+    let segment = Segment::open(&shared).unwrap();
+    assert_eq!(
+        segment.term(BODY, b"zx2").unwrap_err(),
+        CorruptSegment::Order
+    );
+}
+
+#[test]
+fn errors_and_handles_describe_themselves() {
+    assert_eq!(
+        CorruptSegment::Checksum.to_string(),
+        "segment checksum mismatch"
+    );
+    assert_eq!(
+        CorruptSegment::UnsupportedOptions {
+            field: TAGS,
+            options: 4
+        }
+        .to_string(),
+        "field 7 sets unsupported options 0x04"
+    );
+    assert_eq!(
+        BuildError::UnknownField(TAGS).to_string(),
+        "field 7 is not in the schema"
+    );
+    assert_eq!(
+        BuildError::TooManyDocuments.to_string(),
+        "too many documents for one segment"
+    );
+    assert_eq!(MergeError::NoInputs.to_string(), "no segments to merge");
+    assert_eq!(
+        MergeError::Corrupt(CorruptSegment::Order).to_string(),
+        "merge input: segment entries out of order"
+    );
+    let document = Document::new(*b"key");
+    assert_eq!(document.key(), b"key");
+    let image = write(&[]);
+    let segment = Segment::open(&image).unwrap();
+    let none = DeletedDocs::new();
+    let view = View::new(&segment, &none);
+    assert!(format!("{view:?}").starts_with("View"));
+    assert!(!view.is_deleted(0));
+}
+
+#[test]
+fn damaged_headers_are_errors() {
+    let image = write(&[Doc {
+        key: b"a".to_vec(),
+        body: vec!["x".into()],
+        tags: vec![],
+    }]);
+    assert_eq!(Segment::open(&[]).unwrap_err(), CorruptSegment::BadMagic);
+    let mut format = image.clone();
+    format[4] = 9;
+    assert_eq!(
+        Segment::open(&format).unwrap_err(),
+        CorruptSegment::UnsupportedFormat { format: 9 }
+    );
+    let mut options = image.clone();
+    options[64 + 2] = 1 << 2;
+    assert_eq!(
+        Segment::open(&options).unwrap_err(),
+        CorruptSegment::UnsupportedOptions {
+            field: BODY,
+            options: 1 << 2
+        }
+    );
+    let mut flipped = image.clone();
+    let last_body = flipped.len() - 13;
+    flipped[last_body] ^= 1;
+    let segment = Segment::open(&flipped).unwrap();
+    assert_eq!(segment.verify(), Err(CorruptSegment::Checksum));
+    let mut longer = image;
+    longer.insert(70, 0);
+    assert!(Segment::open(&longer).is_err());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn written_segments_read_back(docs in docs_strategy(80, 12, 60)) {
+        let image = write(&docs);
+        assert_reads_back(&image, &docs);
+        // Insertion order does not matter.
+        let reversed: Vec<Doc> = docs.iter().rev().cloned().collect();
+        prop_assert_eq!(write(&reversed), image);
+    }
+
+    #[test]
+    fn merging_writes_what_the_writer_writes_for_the_survivors(
+        inputs in proptest::collection::vec(
+            (docs_strategy(40, 8, 30), proptest::collection::vec(any::<bool>(), 30)),
+            1..4,
+        ),
+    ) {
+        let images: Vec<Vec<u8>> = inputs.iter().map(|(docs, _)| write(docs)).collect();
+        let segments: Vec<Segment<'_>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
+        let mut survivors: BTreeMap<Vec<u8>, Doc> = BTreeMap::new();
+        let deletions: Vec<DeletedDocs> = inputs
+            .iter()
+            .map(|(docs, deleted)| {
+                let mut set = DeletedDocs::new();
+                for (docid, doc) in (0u32..).zip(sorted(docs)) {
+                    if deleted.get(wide(docid)).copied().unwrap_or(false) {
+                        set.insert(docid);
+                    } else {
+                        // Newer inputs come later and replace older live documents.
+                        let _older = survivors.insert(doc.key.clone(), doc);
+                    }
+                }
+                set
+            })
+            .collect();
+        let views: Vec<View<'_, '_>> = segments
+            .iter()
+            .zip(&deletions)
+            .map(|(s, d)| View::new(s, d))
+            .collect();
+        let merged = merge(&views).unwrap();
+        let expected: Vec<Doc> = survivors.into_values().collect();
+        prop_assert_eq!(&merged, &write(&expected));
+        assert_reads_back(&merged, &expected);
+    }
+
+    #[test]
+    fn search_ranks_like_exhaustive_scoring(
+        segments in proptest::collection::vec(
+            (docs_strategy(30, 6, 40), proptest::collection::vec(any::<bool>(), 40)),
+            1..4,
+        ),
+        query in proptest::collection::vec(0usize..8, 1..4),
+        k in 1usize..12,
+        tags in any::<bool>(),
+    ) {
+        // Keys are unique across segments: each segment's keys get its own prefix.
+        let segments: Vec<(Vec<Doc>, BTreeSet<Vec<u8>>)> = segments
+            .into_iter()
+            .enumerate()
+            .map(|(at, (docs, deleted))| {
+                let docs: Vec<Doc> = docs
+                    .into_iter()
+                    .map(|mut d| {
+                        d.key.insert(0, b'a' + u8::try_from(at).unwrap());
+                        d
+                    })
+                    .collect();
+                let gone = sorted(&docs)
+                    .into_iter()
+                    .zip(deleted)
+                    .filter(|(_, deleted)| *deleted)
+                    .map(|(d, _)| d.key)
+                    .collect();
+                (docs, gone)
+            })
+            .collect();
+        let images: Vec<Vec<u8>> = segments.iter().map(|(docs, _)| write(docs)).collect();
+        let opened: Vec<Segment<'_>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
+        let deletions: Vec<DeletedDocs> = opened
+            .iter()
+            .zip(&segments)
+            .map(|(s, (_, gone))| gone.iter().map(|key| s.docid(key).unwrap().unwrap()).collect())
+            .collect();
+        let views: Vec<View<'_, '_>> = opened.iter().zip(&deletions).map(|(s, d)| View::new(s, d)).collect();
+        let (field, prefix) = if tags { (TAGS, "t") } else { (BODY, "w") };
+        let words: Vec<String> = query.iter().map(|w| format!("{prefix}{w}")).collect();
+        let terms: Vec<&[u8]> = words.iter().map(String::as_bytes).collect();
+        let found = search(&views, field, &terms, Bm25Params::default(), k).unwrap();
+        let got: Vec<(u32, Vec<u8>)> = found.iter().map(|f| (f.score(), f.key().to_vec())).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        prop_assert_eq!(got, oracle(&segments, field, &words, k));
+        for hit in &found {
+            prop_assert_eq!(opened[hit.view()].key(hit.docid()).unwrap().unwrap(), hit.key());
+        }
+    }
+
+    #[test]
+    fn damaged_images_are_errors_not_panics(
+        docs in docs_strategy(300, 40, 300),
+        flips in proptest::collection::vec((any::<usize>(), any::<u8>()), 1..4),
+        cut in any::<usize>(),
+    ) {
+        let image = write(&docs);
+        let mut damaged = image.clone();
+        for (at, byte) in flips {
+            let at = at % damaged.len();
+            damaged[at] ^= byte | 1;
+        }
+        exercise(&damaged);
+        if let Ok(segment) = Segment::open(&damaged) {
+            prop_assert_eq!(segment.verify(), Err(CorruptSegment::Checksum));
+        }
+        exercise(&image[..cut % image.len()]);
+    }
+}
+
+/// Reads everything a caller can read from `image`, ignoring the errors.
+fn exercise(image: &[u8]) {
+    let Ok(segment) = Segment::open(image) else {
+        return;
+    };
+    let _verified = segment.verify();
+    for docid in 0..segment.doc_count().min(400) {
+        if let Ok(Some(key)) = segment.key(docid) {
+            let _found = segment.docid(&key);
+        }
+    }
+    for field in [BODY, TAGS] {
+        let _lengths = segment.lengths(field);
+        for word in 0..40 {
+            let term = format!("{}{word}", if field == BODY { "w" } else { "t" });
+            if let Ok(Some(postings)) = segment.term(field, term.as_bytes()) {
+                let _postings = postings.postings();
+            }
+        }
+        let none = DeletedDocs::new();
+        let views = [View::new(&segment, &none)];
+        let _hits = search(
+            &views,
+            field,
+            &[b"w1", b"w2", b"t3"],
+            Bm25Params::default(),
+            5,
+        );
+    }
+    let none = DeletedDocs::new();
+    let _merged = merge(&[View::new(&segment, &none)]);
+}

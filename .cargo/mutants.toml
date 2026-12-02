@@ -26,4 +26,6 @@ exclude_re = [
     # A landing at the cursor's own offset is the posting after the frontier, and `advance` only
     # jumps past a frontier below the target: dropping it there is what stepping over it does.
     "replace > with >= in Cursor<'a, L>::jump",
+    # `low_seven` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
+    'replace \| with \^ in put_varint',
 ]

@@ -1,0 +1,32 @@
+[package]
+name = "concorde-segment"
+version.workspace = true
+edition.workspace = true
+description = "Immutable inverted-index segments for concorde: one contiguous image per segment (term dictionary, posting lists, impacts, document keys and lengths), searched together with BM25 and merged with deletions dropped."
+repository = "https://github.com/perforate-org/concorde"
+keywords = ["inverted-index", "segment", "search", "bm25", "no-std"]
+categories = ["data-structures", "text-processing", "no-std"]
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+readme = "README.md"
+autotests = false
+
+[lints]
+workspace = true
+
+[dependencies]
+concorde-index = { version = "0.1.0", path = "../index" }
+concorde-rank = { version = "0.1.0", path = "../rank" }
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
+
+[dev-dependencies]
+expect-test = "1.5"
+proptest = "1"
+public-api = "0.52"
+rustdoc-json = "0.9"
+
+[[test]]
+name = "segment"
+
+[[test]]
+name = "public_api"
