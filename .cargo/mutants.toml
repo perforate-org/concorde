@@ -1,5 +1,10 @@
 # cargo-mutants configuration.
 
+# `cargo test`, not nextest: the doctests in each crate's documentation run too.
+test_tool = "cargo"
+# Optimized test builds (`[profile.mutants]` in Cargo.toml): the suite runs in a second, not ten.
+profile = "mutants"
+
 # Mutants that cannot change behaviour, only performance. Each entry says why.
 exclude_re = [
     # Kani harnesses: compiled only under `cargo kani`, which checks them.

@@ -86,3 +86,12 @@ alloc_instead_of_core = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 mem_forget = "deny"
+
+# Mutation testing (`just mutants`) builds and tests every mutant with this profile. The suite's
+# largest test rebuilds every prefix of each list shape, quadratic work that takes six seconds
+# unoptimized and half a second at `opt-level = 1`; a mutant rebuilds in about a second either way.
+# Debug assertions and overflow checks stay on, as in `test`: an overflow a mutant causes is caught.
+[profile.mutants]
+inherits = "test"
+opt-level = 1
+debug = "none"

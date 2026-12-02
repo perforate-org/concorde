@@ -40,11 +40,23 @@ eval *args:
 kani:
     cargo kani {{libs}}
 
-# Every surviving mutant is a test the suite is missing.
-# A timed-out mutant hung the suite, so the tests noticed it: only a missed one (exit 2) fails.
-mutants:
+# Every surviving mutant is a test the suite is missing. A timed-out mutant hung the suite, so the
+# tests noticed it. cargo-mutants exits 3 when any mutant timed out even if others were missed, so
+# the recipe fails on the list of missed mutants, not on the exit code. Extra arguments go to
+# cargo-mutants: CI passes `--shard k/n` and, on a pull request, `--in-diff`.
+mutants *args:
     #!/usr/bin/env bash
-    cargo mutants {{libs}} --test-tool cargo || [ $? -eq 3 ]
+    set -uo pipefail
+    rm -f mutants.out/missed.txt
+    cargo mutants {{libs}} {{args}}
+    status=$?
+    # 0 all caught, 2 some missed, 3 some timed out; anything else (a failing baseline) fails.
+    case $status in 0|2|3) ;; *) exit "$status" ;; esac
+    if [ -s mutants.out/missed.txt ]; then
+        echo "missed mutants:" >&2
+        cat mutants.out/missed.txt >&2
+        exit 1
+    fi
 
 # Duplication and complexity (thresholds in `.qlty/qlty.toml`). `qlty smells` exits 0 even with
 # findings, so the gate counts the SARIF results and prints them before failing.

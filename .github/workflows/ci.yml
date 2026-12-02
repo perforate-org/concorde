@@ -48,17 +48,30 @@ jobs:
           kani-version: "0.67.0"
           args: -p concorde-index -p concorde-rank
 
+  # Four runners split the mutants between them (`--shard`); a pull request tests only the mutants on
+  # the lines it changes (`--in-diff`), and main tests them all after every merge.
   mutants:
-    name: Mutation testing
+    name: Mutation testing (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v5
+        with:
+          # A pull request checks out its merge commit; its first parent is the base it merges into.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       # The public API snapshot test runs in every mutant's suite and needs the same nightly.
       - run: rustup toolchain install nightly-2026-10-26 --profile minimal
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-mutants
-      # Exit 3 is timeouts only: those mutants hung the suite, so the tests noticed them.
-      - run: cargo mutants -p concorde-index -p concorde-rank --test-tool cargo || [ $? -eq 3 ]
+          tool: cargo-mutants,just
+      - name: Limit a pull request to its diff
+        if: github.event_name == 'pull_request'
+        run: |
+          git diff HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
+          echo "MUTANTS_DIFF=--in-diff $RUNNER_TEMP/pr.diff" >> "$GITHUB_ENV"
+      - run: just mutants --shard ${{ matrix.shard }}/4 ${MUTANTS_DIFF:-}
