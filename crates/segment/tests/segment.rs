@@ -407,6 +407,37 @@ fn out_of_order_entries_are_errors() {
 }
 
 #[test]
+fn hits_of_several_segments_order_by_score_before_key() {
+    let doc = |key: &[u8], body: &[&str]| Doc {
+        key: key.to_vec(),
+        body: body.iter().map(|unit| (*unit).to_owned()).collect(),
+        tags: vec![],
+    };
+    // The lower key scores lower: a long document in the first segment, a short one in the
+    // second. Equal scores, one per segment, then order by key.
+    let first = write(&[doc(b"a", &["x", "y", "y", "y", "y"]), doc(b"c", &["x"])]);
+    let second = write(&[doc(b"b", &["x"]), doc(b"d", &["x", "y", "y", "y", "y"])]);
+    let (first, second) = (
+        Segment::open(&first).unwrap(),
+        Segment::open(&second).unwrap(),
+    );
+    let none = DeletedDocs::new();
+    let views = [View::new(&first, &none), View::new(&second, &none)];
+    let found = search(&views, BODY, &[b"x"], Bm25Params::default(), 10).unwrap();
+    let keys: Vec<&[u8]> = found.iter().map(concorde_segment::Found::key).collect();
+    assert_eq!(keys, [&b"b"[..], b"c", b"a", b"d"]);
+    assert!(found.windows(2).all(|w| w[0].score() >= w[1].score()));
+    // A cut inside the tie keeps the lower key.
+    let top = search(&views, BODY, &[b"x"], Bm25Params::default(), 1).unwrap();
+    assert_eq!(
+        top.iter()
+            .map(concorde_segment::Found::key)
+            .collect::<Vec<_>>(),
+        [&b"b"[..]]
+    );
+}
+
+#[test]
 fn errors_and_handles_describe_themselves() {
     assert_eq!(
         CorruptSegment::Checksum.to_string(),
