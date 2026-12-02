@@ -61,4 +61,4 @@ pub use codec::{
 pub use error::{AppendError, CorruptPostings, EncodeError};
 pub use posting::{PlainReader, Posting, PostingReader};
 pub use score::{Scorer, TfParts, TfScorer};
-pub use topk::{Hit, QueryList, topk_disjunctive};
+pub use topk::{Hit, QueryList, topk_disjunctive, topk_disjunctive_at_least};

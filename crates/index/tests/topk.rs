@@ -10,7 +10,7 @@
 
 use concorde_index::{
     CorruptPostings, FreqVarintReader, Hit, Posting, PostingReader, QueryList, TfParts, TfScorer,
-    encode_freq_varint, posting_block, topk_disjunctive,
+    encode_freq_varint, posting_block, topk_disjunctive, topk_disjunctive_at_least,
 };
 use proptest::prelude::*;
 extern crate alloc;
@@ -47,6 +47,11 @@ impl Term {
 
 /// Every matching document scored exhaustively, best first, cut to `k`.
 fn oracle(terms: &[Term], parts: &TfParts, k: usize) -> Vec<(u32, u32)> {
+    oracle_at_least(terms, parts, k, 0)
+}
+
+/// As [`oracle`], keeping only documents that score at least `floor`.
+fn oracle_at_least(terms: &[Term], parts: &TfParts, k: usize, floor: u32) -> Vec<(u32, u32)> {
     let mut scores: BTreeMap<u32, u32> = BTreeMap::new();
     for term in terms {
         for (&docid, &tf) in term.docids.iter().zip(&term.tfs) {
@@ -54,7 +59,11 @@ fn oracle(terms: &[Term], parts: &TfParts, k: usize) -> Vec<(u32, u32)> {
             *score = score.saturating_add(term.contribution(tf, parts));
         }
     }
-    let mut ranked: Vec<(u32, u32)> = scores.into_iter().map(|(d, s)| (s, d)).collect();
+    let mut ranked: Vec<(u32, u32)> = scores
+        .into_iter()
+        .map(|(d, s)| (s, d))
+        .filter(|&(s, _)| s >= floor)
+        .collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     ranked.truncate(k);
     ranked
@@ -108,6 +117,17 @@ enum Bounds {
 
 /// Runs the driver and returns its hits and the postings it scored.
 fn drive(terms: &[Term], parts: &TfParts, k: usize, bounds: Bounds) -> (Vec<(u32, u32)>, usize) {
+    drive_at_least(terms, parts, k, bounds, 0)
+}
+
+/// As [`drive`], with a score floor; a floor of 0 runs [`topk_disjunctive`] itself.
+fn drive_at_least(
+    terms: &[Term],
+    parts: &TfParts,
+    k: usize,
+    bounds: Bounds,
+    floor: u32,
+) -> (Vec<(u32, u32)>, usize) {
     let encoded: Vec<Vec<u8>> = terms
         .iter()
         .map(|t| encode_freq_varint(&t.docids, &t.tfs).unwrap())
@@ -134,7 +154,11 @@ fn drive(terms: &[Term], parts: &TfParts, k: usize, bounds: Bounds) -> (Vec<(u32
             QueryList::new(reader, TfScorer::new(term.weight, parts, table))
         })
         .collect();
-    let hits = topk_disjunctive(&mut lists, k).unwrap();
+    let hits = if floor == 0 {
+        topk_disjunctive(&mut lists, k).unwrap()
+    } else {
+        topk_disjunctive_at_least(&mut lists, k, floor).unwrap()
+    };
     let consumed = lists.iter().map(|l| l.reader().consumed).sum();
     (
         hits.iter().map(|h| (h.score(), h.docid())).collect(),
@@ -259,6 +283,23 @@ fn damaged_lists_are_errors() {
     );
 }
 
+#[test]
+fn a_floor_keeps_ties_and_skips_blocks_below_it() {
+    let parts = identity();
+    // Two blocks of postings that each score 1.
+    let weak = [term((1..=256).collect(), 1, 0)];
+    let (all, open) = drive(&weak, &parts, 300, Bounds::Tight);
+    assert_eq!((all.len(), open), (256, 256));
+    let (tied, _) = drive_at_least(&weak, &parts, 300, Bounds::Tight, 1);
+    assert_eq!(tied, all, "hits scoring the floor are kept");
+    let (none, consumed) = drive_at_least(&weak, &parts, 300, Bounds::Tight, 2);
+    assert!(none.is_empty());
+    assert_eq!(
+        consumed, 0,
+        "blocks that cannot reach the floor are skipped"
+    );
+}
+
 fn terms() -> impl Strategy<Value = Vec<Term>> {
     let term = (
         proptest::collection::vec((1u32..300, 0u32..300), 1..800),
@@ -295,6 +336,24 @@ proptest! {
         let expected = oracle(&terms, &parts, k);
         for bounds in [Bounds::Tight, Bounds::Loose, Bounds::Missing] {
             prop_assert_eq!(&drive(&terms, &parts, k, bounds).0, &expected, "{:?}", bounds);
+        }
+    }
+
+    #[test]
+    fn a_floor_keeps_exactly_the_hits_that_reach_it(
+        terms in terms(),
+        k in 1usize..40,
+        floor in 1u32..400,
+    ) {
+        let parts = identity();
+        let expected = oracle_at_least(&terms, &parts, k, floor);
+        for bounds in [Bounds::Tight, Bounds::Loose, Bounds::Missing] {
+            prop_assert_eq!(
+                &drive_at_least(&terms, &parts, k, bounds, floor).0,
+                &expected,
+                "{:?}",
+                bounds
+            );
         }
     }
 }

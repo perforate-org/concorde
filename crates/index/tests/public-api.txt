@@ -168,3 +168,4 @@ pub fn concorde_index::encode_freq_varint(&[u32], &[u32]) -> core::result::Resul
 pub fn concorde_index::encode_varint(&[u32]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_index::EncodeError>
 pub fn concorde_index::posting_block(u32) -> usize
 pub fn concorde_index::topk_disjunctive<R: concorde_index::PostingReader, S: concorde_index::Scorer>(&mut [concorde_index::QueryList<R, S>], usize) -> core::result::Result<alloc::vec::Vec<concorde_index::Hit>, concorde_index::CorruptPostings>
+pub fn concorde_index::topk_disjunctive_at_least<R: concorde_index::PostingReader, S: concorde_index::Scorer>(&mut [concorde_index::QueryList<R, S>], usize, u32) -> core::result::Result<alloc::vec::Vec<concorde_index::Hit>, concorde_index::CorruptPostings>

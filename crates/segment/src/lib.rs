@@ -1,0 +1,83 @@
+//! Immutable segments of an inverted index, for any storage that can hold a byte string.
+//!
+//! A segment is one contiguous image: a term dictionary, each term's posting list and impact
+//! table, the documents' keys, and each field's lengths and norms. Nothing in it changes once
+//! written. An index is a list of segments, a set of deleted docids per segment, and documents
+//! not yet written to one; where those live (a key-value store, a stable-memory cell) is the
+//! caller's choice, and so is where the images live (a file, a run of pages).
+//!
+//! - [`SegmentWriter`] turns [`Document`]s (already analyzed: a key and units per field) into an
+//!   image. Docids follow key order, so a key is found by binary search and merges renumber
+//!   documents monotonically.
+//! - [`Segment`] reads an image: field statistics, a term's postings, a docid's key and a key's
+//!   docid.
+//! - [`search()`] ranks the live documents of several segments together with BM25 from
+//!   `concorde-rank`, summing statistics over the segments, deleted documents included.
+//! - [`merge()`] writes the live documents of several segments as one, byte for byte the image the
+//!   writer gives for them.
+//!
+//! ```
+//! use concorde_rank::Bm25Params;
+//! use concorde_segment::{
+//!     Analyzer, DeletedDocs, Document, FieldId, FieldSpec, Schema, Segment, SegmentWriter, View,
+//!     merge, search,
+//! };
+//!
+//! let body = FieldId::new(0);
+//! let schema = Schema::new([FieldSpec::new(body, Analyzer::new(1, 1))])?;
+//! let image = |docs: &[(&str, &str)]| {
+//!     let mut writer = SegmentWriter::new(schema.clone());
+//!     for (key, text) in docs {
+//!         let mut doc = Document::new(key.as_bytes());
+//!         doc.add(body, text.split(' '));
+//!         writer.add(doc)?;
+//!     }
+//!     writer.finish()
+//! };
+//! let older = image(&[("a", "rust search engine"), ("b", "graph database")])?;
+//! let newer = image(&[("c", "rust graph"), ("d", "search search search")])?;
+//! let (older, newer) = (Segment::open(&older)?, Segment::open(&newer)?);
+//!
+//! // "b" was deleted after its segment was written.
+//! let deleted = DeletedDocs::from_iter(older.docid(b"b")?);
+//! let none = DeletedDocs::new();
+//! let views = [View::new(&older, &deleted), View::new(&newer, &none)];
+//!
+//! let hits = search(&views, body, &[b"search"], Bm25Params::default(), 10)?;
+//! let keys: Vec<&[u8]> = hits.iter().map(|hit| hit.key()).collect();
+//! assert_eq!(keys, [&b"d"[..], b"a"]);
+//!
+//! // Merging drops "b"; the result ranks the same documents.
+//! let merged = merge(&views)?;
+//! let merged = Segment::open(&merged)?;
+//! assert_eq!(merged.doc_count(), 3);
+//! assert_eq!(merged.docid(b"b")?, None);
+//! # Ok::<(), Box<dyn core::error::Error>>(())
+//! ```
+//!
+//! Library code never panics: a damaged image is a [`CorruptSegment`] at the read that meets it.
+//! The crate is `no_std` + `alloc`.
+
+#![no_std]
+
+extern crate alloc;
+
+// Layers, each using only those before it: `field`; then `bytes` and `error`; then `layout` and
+// `postings`; then `read` and `write`; then `search`; then `merge`.
+mod bytes;
+mod error;
+mod field;
+mod layout;
+mod merge;
+mod postings;
+mod read;
+mod search;
+mod write;
+
+pub use error::{BuildError, CorruptSegment, MergeError};
+pub use field::{Analyzer, DuplicateField, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
+pub use merge::merge;
+pub use postings::{DeletedDocs, Deletions, ListReader};
+pub use read::{FieldStats, Segment, TermPostings};
+pub use search::{Found, View, search};
+pub use write::{Document, SegmentWriter};

@@ -1,0 +1,162 @@
+pub mod concorde_segment
+#[non_exhaustive] pub enum concorde_segment::BuildError
+pub concorde_segment::BuildError::DuplicateKey(alloc::vec::Vec<u8>)
+pub concorde_segment::BuildError::Postings(concorde_index::error::EncodeError)
+pub concorde_segment::BuildError::TooManyDocuments
+pub concorde_segment::BuildError::UnknownField(concorde_segment::FieldId)
+impl core::convert::From<concorde_index::error::EncodeError> for concorde_segment::BuildError
+pub fn concorde_segment::BuildError::from(concorde_index::error::EncodeError) -> Self
+impl core::convert::From<concorde_segment::BuildError> for concorde_segment::MergeError
+pub fn concorde_segment::MergeError::from(concorde_segment::BuildError) -> Self
+impl core::error::Error for concorde_segment::BuildError
+impl core::fmt::Display for concorde_segment::BuildError
+pub fn concorde_segment::BuildError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum concorde_segment::CorruptSegment
+pub concorde_segment::CorruptSegment::BadMagic
+pub concorde_segment::CorruptSegment::Checksum
+pub concorde_segment::CorruptSegment::Impacts(concorde_rank::impact::CorruptImpacts)
+pub concorde_segment::CorruptSegment::Length
+pub concorde_segment::CorruptSegment::Order
+pub concorde_segment::CorruptSegment::Postings(concorde_index::error::CorruptPostings)
+pub concorde_segment::CorruptSegment::Truncated
+pub concorde_segment::CorruptSegment::Truncated::offset: usize
+pub concorde_segment::CorruptSegment::UnsupportedFormat
+pub concorde_segment::CorruptSegment::UnsupportedFormat::format: u16
+pub concorde_segment::CorruptSegment::UnsupportedOptions
+pub concorde_segment::CorruptSegment::UnsupportedOptions::field: concorde_segment::FieldId
+pub concorde_segment::CorruptSegment::UnsupportedOptions::options: u8
+pub concorde_segment::CorruptSegment::Varint
+pub concorde_segment::CorruptSegment::Varint::offset: usize
+impl core::convert::From<concorde_index::error::CorruptPostings> for concorde_segment::CorruptSegment
+pub fn concorde_segment::CorruptSegment::from(concorde_index::error::CorruptPostings) -> Self
+impl core::convert::From<concorde_rank::impact::CorruptImpacts> for concorde_segment::CorruptSegment
+pub fn concorde_segment::CorruptSegment::from(concorde_rank::impact::CorruptImpacts) -> Self
+impl core::convert::From<concorde_segment::CorruptSegment> for concorde_segment::MergeError
+pub fn concorde_segment::MergeError::from(concorde_segment::CorruptSegment) -> Self
+impl core::error::Error for concorde_segment::CorruptSegment
+impl core::fmt::Display for concorde_segment::CorruptSegment
+pub fn concorde_segment::CorruptSegment::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum concorde_segment::Frequencies
+pub concorde_segment::Frequencies::Kept
+pub concorde_segment::Frequencies::Omitted
+#[non_exhaustive] pub enum concorde_segment::LengthNorms
+pub concorde_segment::LengthNorms::Kept
+pub concorde_segment::LengthNorms::Omitted
+#[non_exhaustive] pub enum concorde_segment::ListReader<'a>
+pub concorde_segment::ListReader::Docids(concorde_index::codec::VarintReader<'a>)
+pub concorde_segment::ListReader::Frequencies(concorde_index::codec::FreqVarintReader<'a>)
+impl<'a> concorde_segment::ListReader<'a>
+pub fn concorde_segment::ListReader<'a>::collect(self) -> core::result::Result<alloc::vec::Vec<concorde_index::posting::Posting>, concorde_index::error::CorruptPostings>
+pub fn concorde_segment::ListReader<'a>::new(&'a [u8], concorde_segment::Frequencies) -> core::result::Result<Self, concorde_index::error::CorruptPostings>
+impl concorde_index::posting::PostingReader for concorde_segment::ListReader<'_>
+pub fn concorde_segment::ListReader<'_>::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::error::CorruptPostings>
+pub fn concorde_segment::ListReader<'_>::block_end(&self, u32) -> core::option::Option<u32>
+pub fn concorde_segment::ListReader<'_>::len(&self) -> u32
+pub fn concorde_segment::ListReader<'_>::next_step(&mut self) -> core::result::Result<core::option::Option<concorde_index::posting::Posting>, concorde_index::error::CorruptPostings>
+pub fn concorde_segment::ListReader<'_>::peek(&mut self) -> core::result::Result<core::option::Option<u32>, concorde_index::error::CorruptPostings>
+pub fn concorde_segment::ListReader<'_>::pos(&self) -> u32
+pub fn concorde_segment::ListReader<'_>::tf(&mut self) -> core::result::Result<core::option::Option<u8>, concorde_index::error::CorruptPostings>
+#[non_exhaustive] pub enum concorde_segment::MergeError
+pub concorde_segment::MergeError::Build(concorde_segment::BuildError)
+pub concorde_segment::MergeError::Corrupt(concorde_segment::CorruptSegment)
+pub concorde_segment::MergeError::NoInputs
+pub concorde_segment::MergeError::SchemaMismatch
+impl core::convert::From<concorde_segment::BuildError> for concorde_segment::MergeError
+pub fn concorde_segment::MergeError::from(concorde_segment::BuildError) -> Self
+impl core::convert::From<concorde_segment::CorruptSegment> for concorde_segment::MergeError
+pub fn concorde_segment::MergeError::from(concorde_segment::CorruptSegment) -> Self
+impl core::error::Error for concorde_segment::MergeError
+impl core::fmt::Display for concorde_segment::MergeError
+pub fn concorde_segment::MergeError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct concorde_segment::Analyzer
+impl concorde_segment::Analyzer
+pub const fn concorde_segment::Analyzer::id(self) -> u32
+pub const fn concorde_segment::Analyzer::new(u32, u32) -> Self
+pub const fn concorde_segment::Analyzer::version(self) -> u32
+pub struct concorde_segment::DeletedDocs
+impl concorde_segment::DeletedDocs
+pub fn concorde_segment::DeletedDocs::insert(&mut self, u32)
+pub const fn concorde_segment::DeletedDocs::is_empty(&self) -> bool
+pub const fn concorde_segment::DeletedDocs::len(&self) -> u32
+pub const fn concorde_segment::DeletedDocs::new() -> Self
+impl concorde_segment::Deletions for concorde_segment::DeletedDocs
+pub fn concorde_segment::DeletedDocs::is_deleted(&self, u32) -> bool
+impl core::iter::traits::collect::FromIterator<u32> for concorde_segment::DeletedDocs
+pub fn concorde_segment::DeletedDocs::from_iter<I: core::iter::traits::collect::IntoIterator<Item = u32>>(I) -> Self
+pub struct concorde_segment::Document
+impl concorde_segment::Document
+pub fn concorde_segment::Document::add<T: core::convert::AsRef<[u8]>>(&mut self, concorde_segment::FieldId, impl core::iter::traits::collect::IntoIterator<Item = T>)
+pub fn concorde_segment::Document::key(&self) -> &[u8]
+pub fn concorde_segment::Document::new(impl core::convert::Into<alloc::vec::Vec<u8>>) -> Self
+pub struct concorde_segment::DuplicateField(_)
+impl concorde_segment::DuplicateField
+pub const fn concorde_segment::DuplicateField::field(self) -> concorde_segment::FieldId
+impl core::error::Error for concorde_segment::DuplicateField
+impl core::fmt::Display for concorde_segment::DuplicateField
+pub fn concorde_segment::DuplicateField::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct concorde_segment::FieldId(_)
+impl concorde_segment::FieldId
+pub const fn concorde_segment::FieldId::get(self) -> u16
+pub const fn concorde_segment::FieldId::new(u16) -> Self
+pub struct concorde_segment::FieldSpec
+impl concorde_segment::FieldSpec
+pub const fn concorde_segment::FieldSpec::analyzer(self) -> concorde_segment::Analyzer
+pub const fn concorde_segment::FieldSpec::frequencies(self) -> concorde_segment::Frequencies
+pub const fn concorde_segment::FieldSpec::id(self) -> concorde_segment::FieldId
+pub const fn concorde_segment::FieldSpec::new(concorde_segment::FieldId, concorde_segment::Analyzer) -> Self
+pub const fn concorde_segment::FieldSpec::norms(self) -> concorde_segment::LengthNorms
+pub const fn concorde_segment::FieldSpec::with_frequencies(self, concorde_segment::Frequencies) -> Self
+pub const fn concorde_segment::FieldSpec::with_norms(self, concorde_segment::LengthNorms) -> Self
+pub struct concorde_segment::FieldStats
+impl concorde_segment::FieldStats
+pub fn concorde_segment::FieldStats::collection(self) -> concorde_rank::stats::CollectionStats
+pub const fn concorde_segment::FieldStats::spec(self) -> concorde_segment::FieldSpec
+pub const fn concorde_segment::FieldStats::terms(self) -> u32
+pub const fn concorde_segment::FieldStats::with_field(self) -> u32
+pub struct concorde_segment::Found
+impl concorde_segment::Found
+pub const fn concorde_segment::Found::docid(&self) -> u32
+pub fn concorde_segment::Found::key(&self) -> &[u8]
+pub const fn concorde_segment::Found::score(&self) -> u32
+pub const fn concorde_segment::Found::view(&self) -> usize
+pub struct concorde_segment::Schema
+impl concorde_segment::Schema
+pub fn concorde_segment::Schema::fields(&self) -> &[concorde_segment::FieldSpec]
+pub fn concorde_segment::Schema::new(impl core::iter::traits::collect::IntoIterator<Item = concorde_segment::FieldSpec>) -> core::result::Result<Self, concorde_segment::DuplicateField>
+pub struct concorde_segment::Segment<'a>
+impl<'a> concorde_segment::Segment<'a>
+pub const fn concorde_segment::Segment<'a>::doc_count(&self) -> u32
+pub fn concorde_segment::Segment<'a>::docid(&self, &[u8]) -> core::result::Result<core::option::Option<u32>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<'a>::field(&self, concorde_segment::FieldId) -> core::option::Option<concorde_segment::FieldStats>
+pub fn concorde_segment::Segment<'a>::key(&self, u32) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<'a>::lengths(&self, concorde_segment::FieldId) -> core::result::Result<alloc::vec::Vec<u32>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<'a>::norms(&self, concorde_segment::FieldId) -> &'a [u8]
+pub fn concorde_segment::Segment<'a>::open(&'a [u8]) -> core::result::Result<Self, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<'a>::schema(&self) -> concorde_segment::Schema
+pub fn concorde_segment::Segment<'a>::term(&self, concorde_segment::FieldId, &[u8]) -> core::result::Result<core::option::Option<concorde_segment::TermPostings<'a>>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<'a>::verify(&self) -> core::result::Result<(), concorde_segment::CorruptSegment>
+pub struct concorde_segment::SegmentWriter
+impl concorde_segment::SegmentWriter
+pub fn concorde_segment::SegmentWriter::add(&mut self, concorde_segment::Document) -> core::result::Result<(), concorde_segment::BuildError>
+pub fn concorde_segment::SegmentWriter::finish(self) -> core::result::Result<alloc::vec::Vec<u8>, concorde_segment::BuildError>
+pub fn concorde_segment::SegmentWriter::is_empty(&self) -> bool
+pub fn concorde_segment::SegmentWriter::len(&self) -> usize
+pub const fn concorde_segment::SegmentWriter::new(concorde_segment::Schema) -> Self
+pub struct concorde_segment::TermPostings<'a>
+impl<'a> concorde_segment::TermPostings<'a>
+pub const fn concorde_segment::TermPostings<'a>::df(self) -> u32
+pub fn concorde_segment::TermPostings<'a>::postings(self) -> core::result::Result<alloc::vec::Vec<concorde_index::posting::Posting>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::TermPostings<'a>::reader(self) -> core::result::Result<concorde_segment::ListReader<'a>, concorde_segment::CorruptSegment>
+pub struct concorde_segment::View<'s, 'a>
+impl<'s, 'a> concorde_segment::View<'s, 'a>
+pub fn concorde_segment::View<'s, 'a>::is_deleted(&self, u32) -> bool
+pub fn concorde_segment::View<'s, 'a>::new(&'s concorde_segment::Segment<'a>, &'s dyn concorde_segment::Deletions) -> Self
+pub const fn concorde_segment::View<'s, 'a>::segment(&self) -> &'s concorde_segment::Segment<'a>
+impl core::fmt::Debug for concorde_segment::View<'_, '_>
+pub fn concorde_segment::View<'_, '_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub trait concorde_segment::Deletions
+pub fn concorde_segment::Deletions::is_deleted(&self, u32) -> bool
+impl concorde_segment::Deletions for concorde_segment::DeletedDocs
+pub fn concorde_segment::DeletedDocs::is_deleted(&self, u32) -> bool
+pub fn concorde_segment::merge(&[concorde_segment::View<'_, '_>]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_segment::MergeError>
+pub fn concorde_segment::search(&[concorde_segment::View<'_, '_>], concorde_segment::FieldId, &[&[u8]], concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::CorruptSegment>

@@ -1,0 +1,225 @@
+//! Little-endian integers and LEB128 varints: the writer's `put_*` and the reader's [`Cursor`].
+//!
+//! Every read is bounded by its slice, so a damaged length or count is an error, never a read
+//! past the end.
+
+use crate::error::CorruptSegment;
+use alloc::vec::Vec;
+
+/// The bit of a varint byte that says another byte follows.
+const CONTINUES: u8 = 0x80;
+
+/// The most bytes a `u64` takes as LEB128.
+const MAX_VARINT: usize = 10;
+
+/// Appends `value` as LEB128: seven bits per byte, low first, the top bit set on every byte but
+/// the last.
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(low_seven(value) | CONTINUES);
+        value >>= 7;
+    }
+    out.push(low_seven(value));
+}
+
+/// The low seven bits of `value`.
+fn low_seven(value: u64) -> u8 {
+    u8::try_from(value & 0x7f).unwrap_or(0)
+}
+
+/// Appends a `usize` length or offset as LEB128.
+pub(crate) fn put_len(out: &mut Vec<u8>, len: usize) {
+    put_varint(out, u64::try_from(len).unwrap_or(u64::MAX));
+}
+
+/// Appends a length-prefixed byte string.
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_len(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+/// A forward reader over one section.
+#[derive(Clone, Debug)]
+pub(crate) struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    /// Where the next read starts.
+    pub(crate) const fn offset(&self) -> usize {
+        self.at
+    }
+
+    /// Whether every byte has been read.
+    pub(crate) const fn is_done(&self) -> bool {
+        self.at >= self.bytes.len()
+    }
+
+    /// The next `len` bytes.
+    pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], CorruptSegment> {
+        let truncated = CorruptSegment::Truncated { offset: self.at };
+        let end = self.at.checked_add(len).ok_or(truncated)?;
+        let taken = self.bytes.get(self.at..end).ok_or(truncated)?;
+        self.at = end;
+        Ok(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], CorruptSegment> {
+        let offset = self.at;
+        self.take(N)?
+            .try_into()
+            .map_err(|_| CorruptSegment::Truncated { offset })
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8, CorruptSegment> {
+        let [byte] = self.array()?;
+        Ok(byte)
+    }
+
+    pub(crate) fn u16(&mut self) -> Result<u16, CorruptSegment> {
+        self.array().map(u16::from_le_bytes)
+    }
+
+    pub(crate) fn u32(&mut self) -> Result<u32, CorruptSegment> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    pub(crate) fn u64(&mut self) -> Result<u64, CorruptSegment> {
+        self.array().map(u64::from_le_bytes)
+    }
+
+    /// A LEB128 varint of at most ten bytes that fits a `u64`.
+    pub(crate) fn varint(&mut self) -> Result<u64, CorruptSegment> {
+        let start = self.at;
+        let bad = CorruptSegment::Varint { offset: start };
+        let mut value = 0u64;
+        for index in 0..MAX_VARINT {
+            let byte = self.u8()?;
+            let shift = u32::try_from(index).map_err(|_| bad)?.saturating_mul(7);
+            let bits = u64::from(byte & 0x7f);
+            let shifted = bits.checked_shl(shift).ok_or(bad)?;
+            // The tenth byte carries the top bit of a `u64` alone.
+            if shifted >> shift != bits {
+                return Err(bad);
+            }
+            value |= shifted;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(bad)
+    }
+
+    /// A varint that fits a `u32`.
+    pub(crate) fn varint_u32(&mut self) -> Result<u32, CorruptSegment> {
+        let offset = self.at;
+        u32::try_from(self.varint()?).map_err(|_| CorruptSegment::Varint { offset })
+    }
+
+    /// A varint that fits a `usize`.
+    pub(crate) fn len(&mut self) -> Result<usize, CorruptSegment> {
+        let offset = self.at;
+        usize::try_from(self.varint()?).map_err(|_| CorruptSegment::Varint { offset })
+    }
+
+    /// A length-prefixed byte string.
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8], CorruptSegment> {
+        let len = self.len()?;
+        self.take(len)
+    }
+}
+
+/// `bytes[start..start + len]`, or [`CorruptSegment::Truncated`].
+pub(crate) fn section(bytes: &[u8], start: usize, len: usize) -> Result<&[u8], CorruptSegment> {
+    let truncated = CorruptSegment::Truncated { offset: start };
+    let end = start.checked_add(len).ok_or(truncated)?;
+    bytes.get(start..end).ok_or(truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varints_round_trip_and_reject_overflow() {
+        for value in [
+            0,
+            1,
+            127,
+            128,
+            300,
+            u64::from(u32::MAX),
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let mut out = Vec::new();
+            put_varint(&mut out, value);
+            let mut cursor = Cursor::new(&out);
+            assert_eq!(cursor.varint(), Ok(value));
+            assert!(cursor.is_done());
+        }
+        // Eleven continuation bytes, and a tenth byte above the top bit.
+        assert!(Cursor::new(&[0x80; 11]).varint().is_err());
+        let mut over = [0xff; 10];
+        over[9] = 0x02;
+        assert_eq!(
+            Cursor::new(&over).varint(),
+            Err(CorruptSegment::Varint { offset: 0 })
+        );
+        assert_eq!(
+            Cursor::new(&[0x80]).varint(),
+            Err(CorruptSegment::Truncated { offset: 1 })
+        );
+        let mut big = Vec::new();
+        put_varint(&mut big, u64::from(u32::MAX) + 1);
+        assert!(Cursor::new(&big).varint_u32().is_err());
+    }
+
+    #[test]
+    fn fixed_width_reads_are_little_endian_and_bounded() {
+        let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let mut cursor = Cursor::new(&bytes);
+        assert_eq!(cursor.u8(), Ok(1));
+        assert_eq!(cursor.u16(), Ok(0x0302));
+        assert_eq!(cursor.u32(), Ok(0x0706_0504));
+        assert_eq!(cursor.offset(), 7);
+        assert!(!cursor.is_done());
+        assert_eq!(cursor.u64(), Err(CorruptSegment::Truncated { offset: 7 }));
+        assert_eq!(section(&bytes, 8, 1), Ok(&[9][..]));
+        assert!(section(&bytes, 8, 2).is_err());
+        assert!(section(&bytes, usize::MAX, 2).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Decoding never panics on any ten bytes and never reads past them.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn varint_decoding_is_total() {
+        let bytes: [u8; MAX_VARINT] = kani::any();
+        let mut cursor = Cursor::new(&bytes);
+        let _decoded = cursor.varint();
+        assert!(cursor.offset() <= MAX_VARINT);
+    }
+
+    /// Every `u64` round-trips.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn varints_round_trip() {
+        let value: u64 = kani::any();
+        let mut out = Vec::with_capacity(MAX_VARINT);
+        put_varint(&mut out, value);
+        assert!(out.len() <= MAX_VARINT);
+        let mut cursor = Cursor::new(&out);
+        assert_eq!(cursor.varint(), Ok(value));
+        assert!(cursor.is_done());
+    }
+}

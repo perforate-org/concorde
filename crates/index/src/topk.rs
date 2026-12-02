@@ -190,6 +190,25 @@ pub fn topk_disjunctive<R: PostingReader, S: Scorer>(
     lists: &mut [QueryList<R, S>],
     k: usize,
 ) -> Result<Vec<Hit>, CorruptPostings> {
+    topk_disjunctive_at_least(lists, k, 0)
+}
+
+/// The `k` best documents matching any of `lists` that score at least `floor`, best first, as
+/// [`topk_disjunctive`] ranks them.
+///
+/// A query over several independent collections (the segments of an index) runs one collection
+/// after another with the `k`-th score found so far as the floor: blocks that cannot reach it are
+/// skipped from the start instead of after `k` hits have been found again. A document scoring
+/// exactly the floor is kept, so the caller decides ties between collections.
+///
+/// # Errors
+///
+/// [`CorruptPostings`] when a list cannot be decoded.
+pub fn topk_disjunctive_at_least<R: PostingReader, S: Scorer>(
+    lists: &mut [QueryList<R, S>],
+    k: usize,
+    floor: u32,
+) -> Result<Vec<Hit>, CorruptPostings> {
     if k == 0 {
         return Ok(Vec::new());
     }
@@ -207,7 +226,7 @@ pub fn topk_disjunctive<R: PostingReader, S: Scorer>(
         let Some(active) = lists.get_mut(live..).filter(|active| !active.is_empty()) else {
             break;
         };
-        match prune(active, threshold(&heap, k))? {
+        match prune(active, threshold(&heap, k, floor))? {
             Round::Done => break,
             Round::Skipped => sort_by_frontier(lists),
             Round::Evaluate => {
@@ -215,7 +234,9 @@ pub fn topk_disjunctive<R: PostingReader, S: Scorer>(
                     break;
                 };
                 sort_by_frontier(lists);
-                admit(&mut heap, k, hit);
+                if hit.score >= floor {
+                    admit(&mut heap, k, hit);
+                }
             }
         }
     }
@@ -227,16 +248,15 @@ pub fn topk_disjunctive<R: PostingReader, S: Scorer>(
 /// What a candidate must score to enter the heap.
 #[derive(Clone, Copy, Debug)]
 enum Threshold {
-    /// The heap has room: any candidate enters.
-    Open,
     /// The heap is full: a candidate must score at least this.
     Required(u32),
     /// The worst kept hit scores `u32::MAX`: nothing can beat it.
     Unbeatable,
 }
 
+/// Every kept hit scores at least `floor`, so a full heap's requirement is already above it.
 #[inline(always)]
-fn threshold(heap: &BinaryHeap<Reverse<Hit>>, k: usize) -> Threshold {
+fn threshold(heap: &BinaryHeap<Reverse<Hit>>, k: usize, floor: u32) -> Threshold {
     match heap.peek() {
         // Candidates arrive in docid order, so a tie with the worst hit loses: a candidate must
         // score strictly more.
@@ -244,7 +264,8 @@ fn threshold(heap: &BinaryHeap<Reverse<Hit>>, k: usize) -> Threshold {
             .score
             .checked_add(1)
             .map_or(Threshold::Unbeatable, Threshold::Required),
-        Some(_) | None => Threshold::Open,
+        // Room in the heap: anything reaching the floor enters (a floor of 0 admits everything).
+        Some(_) | None => Threshold::Required(floor),
     }
 }
 
@@ -267,7 +288,6 @@ fn prune<R: PostingReader, S: Scorer>(
     threshold: Threshold,
 ) -> Result<Round, CorruptPostings> {
     let required = match threshold {
-        Threshold::Open => return Ok(Round::Evaluate),
         Threshold::Unbeatable => return Ok(Round::Done),
         Threshold::Required(required) => required,
     };
