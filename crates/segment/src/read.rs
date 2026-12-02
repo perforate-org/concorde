@@ -417,9 +417,13 @@ impl<S: Source> Segment<S> {
                 .partition_point(|block| block.first.as_slice() <= key)
                 .checked_sub(1)
         };
+        let blocks: Vec<Option<usize>> = keys.iter().map(block_of).collect();
         let mut docids = Vec::with_capacity(keys.len());
-        for chunk in keys.chunk_by(|a, b| block_of(a) == block_of(b)) {
-            docids.extend(self.docids_in(chunk.first().and_then(block_of), chunk)?);
+        let mut rest = keys;
+        for run in blocks.chunk_by(|a, b| a == b) {
+            let (chunk, after) = rest.split_at_checked(run.len()).unwrap_or((rest, &[]));
+            rest = after;
+            docids.extend(self.docids_in(run.first().copied().flatten(), chunk)?);
         }
         Ok(docids)
     }

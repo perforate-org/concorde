@@ -300,6 +300,8 @@ enum Move {
     Tf,
     Next,
     Advance(u32),
+    /// A block read into a buffer of this many postings.
+    Block(usize),
 }
 
 fn moves() -> impl Strategy<Value = Vec<Move>> {
@@ -309,6 +311,7 @@ fn moves() -> impl Strategy<Value = Vec<Move>> {
             Just(Move::Tf),
             Just(Move::Next),
             (0u32..2_000_000).prop_map(Move::Advance),
+            (0usize..200).prop_map(Move::Block),
         ],
         0..64,
     )
@@ -352,6 +355,18 @@ impl Model {
                 }
                 self.postings.get(self.pos).map(|p| p.docid())
             }
+            Move::Block(room) => {
+                // The rest of the frontier's block, as far as the buffer holds it.
+                let end = ((self.pos | 127) + 1).min(self.postings.len());
+                let read = end.saturating_sub(self.pos).min(*room);
+                let last = self.pos + read;
+                let answer = self
+                    .postings
+                    .get(self.pos..last)
+                    .and_then(<[Posting]>::last);
+                self.pos = last;
+                answer.map(|p| p.docid() ^ u32::from(p.tf()) << 24)
+            }
         };
         (answer, u32::try_from(self.pos).unwrap())
     }
@@ -363,6 +378,12 @@ fn run(reader: &mut impl PostingReader, step: &Move) -> (Option<u32>, u32) {
         Move::Tf => reader.tf().unwrap().map(u32::from),
         Move::Next => reader.next().unwrap(),
         Move::Advance(target) => reader.advance(*target).unwrap(),
+        Move::Block(room) => {
+            let mut buffer = vec![Posting::new(0, 0); *room];
+            let read = reader.next_block(&mut buffer).unwrap();
+            buffer.truncate(read);
+            buffer.last().map(|p| p.docid() ^ u32::from(p.tf()) << 24)
+        }
     };
     (answer, reader.pos())
 }
@@ -490,8 +511,13 @@ proptest! {
         let freq = encode_freq_varint(&docids, &tfs).unwrap();
         let mut plain_reader = VarintReader::new(&plain).unwrap();
         let mut freq_reader = FreqVarintReader::new(&freq).unwrap();
+        let mut model_reader = PlainReader::new(&docids);
         let mut plain_model = Model {
             postings: docids.iter().map(|&d| Posting::new(d, 1)).collect(),
+            pos: 0,
+        };
+        let mut model_model = Model {
+            postings: plain_model.postings.clone(),
             pos: 0,
         };
         let mut freq_model = Model {
@@ -501,6 +527,7 @@ proptest! {
         for step in &steps {
             prop_assert_eq!(run(&mut plain_reader, step), plain_model.apply(step));
             prop_assert_eq!(run(&mut freq_reader, step), freq_model.apply(step));
+            prop_assert_eq!(run(&mut model_reader, step), model_model.apply(step));
         }
     }
 

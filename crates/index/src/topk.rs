@@ -14,8 +14,9 @@
 //! block end: no document up to it can qualify, since each list contributes at most its frontier
 //! block's bound to such a document. When every frontier block runs to the end of its list, no
 //! remaining document can qualify. Once one list is left (from the start, for a one-term query),
-//! there is nothing to order or sum: each of its blocks is skipped whole or scored posting by
-//! posting without a round per posting. The loop allocates nothing.
+//! there is nothing to order or sum: each of its blocks is skipped whole or decoded in one go
+//! ([`PostingReader::next_block`]) and scored without a round per posting. The loop allocates
+//! nothing.
 
 // Every round runs these helpers once per list and posting; left to the inliner, the driver keeps
 // some as calls and passes their `Result`s through memory.
@@ -24,9 +25,9 @@
     reason = "measured: the driver's round must inline whole"
 )]
 
-use crate::block::posting_block;
+use crate::block::{BLOCK_POSTINGS, posting_block};
 use crate::error::CorruptPostings;
-use crate::posting::PostingReader;
+use crate::posting::{Posting, PostingReader};
 use crate::score::Scorer;
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
@@ -127,6 +128,20 @@ impl<R: PostingReader, S: Scorer> QueryList<R, S> {
     #[inline(always)]
     const fn frontier_bound(&self) -> u32 {
         self.bound.bound
+    }
+
+    /// Consumes the frontier's block, decoded in one go, and hands each posting's hit to `each`.
+    #[inline(always)]
+    fn take_block(&mut self, mut each: impl FnMut(Hit)) -> Result<(), CorruptPostings> {
+        let mut block = [Posting::new(0, 0); BLOCK_POSTINGS];
+        let read = self.reader.next_block(&mut block)?;
+        for &posting in block.iter().take(read) {
+            each(Hit {
+                score: self.scorer.score(posting),
+                docid: posting.docid(),
+            });
+        }
+        self.refresh()
     }
 
     /// Consumes the frontier posting and returns its contribution.
@@ -275,7 +290,7 @@ fn drain<R: PostingReader, S: Scorer>(
             break;
         };
         if list.frontier_bound() >= required {
-            score_block(list, heap, k, floor)?;
+            list.take_block(|hit| offer(heap, k, floor, hit))?;
             continue;
         }
         let Some(next) = list.next_block() else {
@@ -284,35 +299,6 @@ fn drain<R: PostingReader, S: Scorer>(
         list.skip_to(next)?;
     }
     Ok(())
-}
-
-/// Scores the postings of the frontier's block and moves the frontier past them. Postings past
-/// the block that the reader reaches on the way are scored too: scoring a document never loses
-/// one, only skipping does.
-#[inline(always)]
-fn score_block<R: PostingReader, S: Scorer>(
-    list: &mut QueryList<R, S>,
-    heap: &mut BinaryHeap<Reverse<Hit>>,
-    k: usize,
-    floor: u32,
-) -> Result<(), CorruptPostings> {
-    let block = list.bound.block;
-    while posting_block(list.reader.pos()) == block {
-        let Some(posting) = list.reader.next_step()? else {
-            break;
-        };
-        let score = list.scorer.score(posting);
-        offer(
-            heap,
-            k,
-            floor,
-            Hit {
-                score,
-                docid: posting.docid(),
-            },
-        );
-    }
-    list.refresh()
 }
 
 /// Keeps `hit` when it reaches the floor and the heap has room or it beats the worst kept hit.

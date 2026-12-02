@@ -129,7 +129,17 @@ impl<'a> KeyGroups<'a> {
         let mut walk: Option<Walk<'a>> = None;
         for (at, key) in keys {
             let key = key.as_ref();
-            let group = self.groups.search(key)?;
+            // Ascending keys mostly stay in the group walked, past its key: one comparison instead
+            // of a search.
+            let group = match &walk {
+                Some(open)
+                    if open.keys.current().is_some_and(|current| current <= key)
+                        && self.groups.before_next(open.group, key)? =>
+                {
+                    open.group
+                }
+                _ => self.groups.search(key)?,
+            };
             // A walk in the group that has not passed `key` goes on from where it is.
             let walk = self.walk_in(&mut walk, group, |walk| {
                 walk.keys.current().is_none_or(|current| current <= key)

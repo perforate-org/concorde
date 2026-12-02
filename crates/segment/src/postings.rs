@@ -206,6 +206,13 @@ impl PostingReader for ListReader<'_> {
         }
     }
 
+    fn next_block(&mut self, out: &mut [Posting]) -> Result<usize, CorruptPostings> {
+        match self {
+            Self::Frequencies(reader) => reader.next_block(out),
+            Self::Docids(reader) => reader.next_block(out),
+        }
+    }
+
     fn advance(&mut self, target: u32) -> Result<Option<u32>, CorruptPostings> {
         match self {
             Self::Frequencies(reader) => reader.advance(target),
@@ -236,6 +243,16 @@ enum Check {
     Done,
 }
 
+/// Whether a docid a [`LiveReader`] meets is live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Docid {
+    Live,
+    /// Deleted, and some later docid is live.
+    Deleted,
+    /// Deleted, as is every later docid.
+    Last,
+}
+
 /// A reader that hides deleted documents.
 ///
 /// [`PostingReader::pos`] and [`PostingReader::block_end`] are the stored list's, so the
@@ -244,9 +261,9 @@ pub(crate) struct LiveReader<'d, R> {
     inner: R,
     deleted: &'d dyn Deletions,
     frontier: Frontier,
-    /// The last docid of the live run the reader is in: the reader never moves back, so every
-    /// docid it meets up to this one is live.
-    live_through: Option<u32>,
+    /// The live run asked for last: docids before it are deleted, docids in it live. The reader
+    /// never moves back, so it answers every docid up to its end.
+    run: Option<RangeInclusive<u32>>,
 }
 
 impl<R: core::fmt::Debug> core::fmt::Debug for LiveReader<'_, R> {
@@ -264,25 +281,43 @@ impl<'d, R: PostingReader> LiveReader<'d, R> {
             inner,
             deleted,
             frontier: Frontier::Unchecked,
-            live_through: None,
+            run: None,
         }
     }
 
-    /// Checks `docid`, which the inner reader has reached, asking for the next live run only when
-    /// `docid` is past the one known.
+    /// Whether `docid` (at or past every docid classified before) is live, asking for the next
+    /// live run only when `docid` is past the one known.
+    fn classify(&mut self, docid: u32) -> Docid {
+        if let Some(run) = &self.run
+            && docid <= *run.end()
+        {
+            return if docid >= *run.start() {
+                Docid::Live
+            } else {
+                Docid::Deleted
+            };
+        }
+        self.run = self.deleted.live_run(docid);
+        match &self.run {
+            None => Docid::Last,
+            Some(run) if *run.start() == docid => Docid::Live,
+            Some(_) => Docid::Deleted,
+        }
+    }
+
+    /// Checks `docid`, which the inner reader has reached, moving the inner reader to the next
+    /// live run when it is deleted.
     fn check(&mut self, docid: u32) -> Result<Check, CorruptPostings> {
-        if self.live_through.is_some_and(|last| docid <= last) {
-            return Ok(Check::Live);
+        match self.classify(docid) {
+            Docid::Live => Ok(Check::Live),
+            Docid::Last => Ok(Check::Done),
+            Docid::Deleted => {
+                if let Some(run) = &self.run {
+                    let _landed = self.inner.advance(*run.start())?;
+                }
+                Ok(Check::Moved)
+            }
         }
-        let Some(run) = self.deleted.live_run(docid) else {
-            return Ok(Check::Done);
-        };
-        self.live_through = Some(*run.end());
-        if *run.start() == docid {
-            return Ok(Check::Live);
-        }
-        let _landed = self.inner.advance(*run.start())?;
-        Ok(Check::Moved)
     }
 
     /// Moves the inner reader's frontier to the next live posting.
@@ -356,6 +391,52 @@ impl<R: PostingReader> PostingReader for LiveReader<'_, R> {
             }
         }
         Ok(None)
+    }
+
+    /// Decodes the block in one go, then keeps its live postings: within a block the deletions
+    /// are asked at most once per live run.
+    fn next_block(&mut self, out: &mut [Posting]) -> Result<usize, CorruptPostings> {
+        if self.frontier == Frontier::Done {
+            return Ok(0);
+        }
+        let read = self.inner.next_block(out)?;
+        self.frontier = Frontier::Unchecked;
+        let last = out
+            .get(..read)
+            .and_then(<[Posting]>::last)
+            .map(|p| p.docid());
+        let mut kept = 0usize;
+        for at in 0..read {
+            let Some(posting) = out.get(at).copied() else {
+                break;
+            };
+            match self.classify(posting.docid()) {
+                Docid::Live => {}
+                Docid::Deleted => continue,
+                Docid::Last => {
+                    self.frontier = Frontier::Done;
+                    break;
+                }
+            }
+            if let Some(slot) = out.get_mut(kept) {
+                *slot = posting;
+            }
+            kept = kept.saturating_add(1);
+            // Mostly one live run covers the rest of the block: keep it whole.
+            if self
+                .run
+                .as_ref()
+                .zip(last)
+                .is_some_and(|(run, last)| last <= *run.end())
+            {
+                let rest = at.saturating_add(1)..read;
+                let moved = rest.len();
+                out.copy_within(rest, kept);
+                kept = kept.saturating_add(moved);
+                break;
+            }
+        }
+        Ok(kept)
     }
 
     fn advance(&mut self, target: u32) -> Result<Option<u32>, CorruptPostings> {
@@ -474,5 +555,58 @@ mod tests {
         assert_eq!(live.next_step().unwrap(), Some(Posting::new(8, 5)));
         assert_eq!(live.peek().unwrap(), None);
         assert_eq!(live.block_end(0), None);
+    }
+
+    /// Every live posting, read a block at a time through buffers of `room`.
+    fn by_blocks(live: &mut impl PostingReader, room: usize) -> Vec<Posting> {
+        let mut buffer = alloc::vec![Posting::new(0, 0); room];
+        let mut found = Vec::new();
+        while live.peek().unwrap().is_some() {
+            let read = live.next_block(&mut buffer).unwrap();
+            found.extend(buffer.iter().take(read));
+        }
+        found
+    }
+
+    #[test]
+    fn live_readers_read_blocks_as_they_step() {
+        let docids: Vec<u32> = (0..400).map(|n| n * 3).collect();
+        let tfs: Vec<u32> = (0..400).map(|n| n % 5 + 1).collect();
+        let list = encode_freq_varint(&docids, &tfs).unwrap();
+        let deletion_sets: [DeletedDocs; 4] = [
+            DeletedDocs::new(),
+            [0, 3, 300, 381, 384, 600].into_iter().collect(),
+            (0..1200).filter(|docid| docid % 7 != 0).collect(),
+            (390..1200).collect(),
+        ];
+        for deleted in &deletion_sets {
+            let reader = || ListReader::new(&list, Frequencies::Kept).unwrap();
+            let mut stepped = Vec::new();
+            let mut live = LiveReader::new(reader(), deleted);
+            while let Some(posting) = live.next_step().unwrap() {
+                stepped.push(posting);
+            }
+            for room in [128, 7, 1] {
+                assert_eq!(
+                    by_blocks(&mut LiveReader::new(reader(), deleted), room),
+                    stepped
+                );
+            }
+            // A checked frontier goes first, and an empty buffer takes nothing.
+            let mut live = LiveReader::new(reader(), deleted);
+            let first = live.peek().unwrap();
+            assert_eq!(live.next_block(&mut []).unwrap(), 0);
+            assert_eq!(live.peek().unwrap(), first);
+            assert_eq!(by_blocks(&mut live, 128), stepped);
+            assert_eq!(live.next_block(&mut [Posting::new(0, 0)]).unwrap(), 0);
+        }
+        let allowed = Allowed(alloc::vec![3, 6, 900, 1197, 5000]);
+        let mut live =
+            LiveReader::new(ListReader::new(&list, Frequencies::Kept).unwrap(), &allowed);
+        let found: Vec<u32> = by_blocks(&mut live, 128)
+            .iter()
+            .map(|p| p.docid())
+            .collect();
+        assert_eq!(found, [3, 6, 900, 1197]);
     }
 }

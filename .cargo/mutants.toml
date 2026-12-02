@@ -26,13 +26,16 @@ exclude_re = [
     # A landing at the cursor's own offset is the posting after the frontier, and `advance` only
     # jumps past a frontier below the target: dropping it there is what stepping over it does.
     "replace > with >= in Cursor<'a, L>::jump",
-    # The floor only lets a segment's driver skip hits that cannot reach the top k; with a lower
-    # floor it returns them and the merge drops them.
-    'replace floor -> u32 with',
     # A walk reused past its group or reopened before its key decodes the same keys: group
     # starts are whole keys. The checks only choose the shorter decoding.
     "replace == with != in KeyGroups<'a>::walk_in",
     "replace <= with > in KeyGroups<'a>::positions",
+    # Re-searching the groups for every key finds the group the open walk is in; the reuse
+    # checks only skip that search.
+    "replace Groups<'a>::before_next -> Result<bool, CorruptSegment> with Ok\\(false\\)",
+    "replace match guard .* with false in KeyGroups<'a>::positions",
+    # A one-byte varint taken by the general loop decodes the same: the first check is a shortcut.
+    'replace & with \| in leb128_in',
     # A word's base docid has its low six bits clear, so adding the bit with `^` is `|`.
     'replace \| with \^ in DeletedDocs::next',
     # `low_seven` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.

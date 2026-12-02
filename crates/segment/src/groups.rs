@@ -107,6 +107,20 @@ impl<'a> Groups<'a> {
         Ok(low)
     }
 
+    /// Whether `key` sorts before the first key of the group after `group` (always, for the
+    /// last group): a key at or after `group`'s first lies in `group`.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment`] when that first key cannot be read.
+    pub(crate) fn before_next(&self, group: usize, key: &[u8]) -> Result<bool, CorruptSegment> {
+        let next = group.saturating_add(1);
+        if next >= self.count.div_ceil(GROUP) {
+            return Ok(true);
+        }
+        Ok(key < self.first_of(next)?)
+    }
+
     /// A reader at the start of `group` with its decoder, and the rest of its record (empty for
     /// the first group, whose fields are all zero).
     ///
