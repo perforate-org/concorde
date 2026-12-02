@@ -17,7 +17,7 @@ The crate knows storage facts only. Docids and term frequencies are opaque integ
 list brings a `Scorer` from the ranking layer above, which weighs its postings and bounds each
 docid block, and contributions are summed as given. `TfScorer` is the model-free one (a weight
 plus a tf→part table); BM25, the default model, lives in
-[`concorde-rank`](crates/concorde-rank/README.md). Analyzers live elsewhere (for Japanese, see
+[`concorde-rank`](crates/rank/README.md). Analyzers live elsewhere (for Japanese, see
 [morph-dict](https://github.com/perforate-org/morph-dict)). The crate is `no_std` + `alloc`.
 
 ## Use
@@ -54,7 +54,7 @@ and forwards `advance` and `next_step` to the inner reader, so skipping stays th
 
 The code is the one source of truth. Each module's documentation (`cargo doc
 --document-private-items`) draws its byte layout and gives the reasons for its choices;
-`crates/concorde-index/tests/public-api.txt` pins the public API, and `tests/postings.rs` pins the
+`crates/index/tests/public-api.txt` pins the public API, and `tests/postings.rs` pins the
 wire layout byte for byte.
 
 ## Development
@@ -62,9 +62,9 @@ wire layout byte for byte.
 `just gate` runs fmt, clippy, tests, docs, deslop-please and qlty; `just kani` the proofs and
 `just mutants` mutation testing.
 
-`crates/concorde-eval` measures ranking quality and cost on a mixed English and Japanese
+`crates/eval` measures ranking quality and cost on a mixed English and Japanese
 dataset suite (`just fetch-datasets`, then `just eval`); see its
-[README](crates/concorde-eval/README.md).
+[README](crates/eval/README.md).
 
 ## Origin and license
 

@@ -25,12 +25,12 @@ deslop:
 test:
     cargo test --workspace --all-features
 
-# Retrieval quality and cost on the evaluation datasets (crates/concorde-eval/README.md).
+# Retrieval quality and cost on the evaluation datasets (crates/eval/README.md).
 # `just fetch-datasets` once, then `just eval` (extra arguments go to `concorde-eval`).
 datasets := "target/eval-datasets"
 
 fetch-datasets *args:
-    python3 crates/concorde-eval/scripts/fetch_datasets.py {{datasets}} {{args}}
+    python3 crates/eval/scripts/fetch_datasets.py {{datasets}} {{args}}
 
 eval *args:
     cargo run --release -p concorde-eval -- --json target/eval-report.json {{args}} $(find {{datasets}} -mindepth 1 -maxdepth 1 -type d -not -name '.*' | sort)
