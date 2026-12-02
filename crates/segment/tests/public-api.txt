@@ -80,6 +80,7 @@ pub const fn concorde_segment::DeletedDocs::len(&self) -> u32
 pub const fn concorde_segment::DeletedDocs::new() -> Self
 impl concorde_segment::Deletions for concorde_segment::DeletedDocs
 pub fn concorde_segment::DeletedDocs::is_deleted(&self, u32) -> bool
+pub fn concorde_segment::DeletedDocs::live_run(&self, u32) -> core::option::Option<core::ops::range::RangeInclusive<u32>>
 impl core::iter::traits::collect::FromIterator<u32> for concorde_segment::DeletedDocs
 pub fn concorde_segment::DeletedDocs::from_iter<I: core::iter::traits::collect::IntoIterator<Item = u32>>(I) -> Self
 pub struct concorde_segment::Document
@@ -126,8 +127,10 @@ pub struct concorde_segment::Segment<S>
 impl<S: concorde_segment::Source> concorde_segment::Segment<S>
 pub const fn concorde_segment::Segment<S>::doc_count(&self) -> u32
 pub fn concorde_segment::Segment<S>::docid(&self, &[u8]) -> core::result::Result<core::option::Option<u32>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<S>::docids_of<K: core::convert::AsRef<[u8]>>(&self, &[K]) -> core::result::Result<alloc::vec::Vec<core::option::Option<u32>>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::field(&self, concorde_segment::FieldId) -> core::option::Option<concorde_segment::FieldStats>
 pub fn concorde_segment::Segment<S>::key(&self, u32) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<S>::keys_of(&self, &[u32]) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::lengths(&self, concorde_segment::FieldId) -> core::result::Result<alloc::vec::Vec<u32>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::norms(&self, concorde_segment::FieldId) -> &[u8]
 pub fn concorde_segment::Segment<S>::open(S) -> core::result::Result<Self, concorde_segment::CorruptSegment>
@@ -158,8 +161,10 @@ pub fn concorde_segment::View<'_, S>::clone(&self) -> Self
 impl<S> core::marker::Copy for concorde_segment::View<'_, S>
 pub trait concorde_segment::Deletions
 pub fn concorde_segment::Deletions::is_deleted(&self, u32) -> bool
+pub fn concorde_segment::Deletions::live_run(&self, u32) -> core::option::Option<core::ops::range::RangeInclusive<u32>>
 impl concorde_segment::Deletions for concorde_segment::DeletedDocs
 pub fn concorde_segment::DeletedDocs::is_deleted(&self, u32) -> bool
+pub fn concorde_segment::DeletedDocs::live_run(&self, u32) -> core::option::Option<core::ops::range::RangeInclusive<u32>>
 pub trait concorde_segment::Source
 pub fn concorde_segment::Source::read(&self, usize, usize) -> alloc::borrow::Cow<'_, [u8]>
 pub fn concorde_segment::Source::size(&self) -> usize

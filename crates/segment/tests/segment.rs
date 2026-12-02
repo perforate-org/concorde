@@ -138,6 +138,30 @@ fn assert_reads_back(image: &[u8], docs: &[Doc]) {
     );
     assert_eq!(segment.docid(b"doc/").unwrap(), None);
     assert_eq!(segment.docid(b"zzz").unwrap(), None);
+    // The batch lookups agree with the single ones, on every other document and on all.
+    let keys: Vec<Vec<u8>> = docs.iter().map(|d| d.key.clone()).collect();
+    for step in [2, 1] {
+        let docids: Vec<u32> = (0..segment.doc_count()).step_by(step).collect();
+        let expected: Vec<Vec<u8>> = docids
+            .iter()
+            .map(|&n| keys.get(wide(n)).unwrap().clone())
+            .collect();
+        assert_eq!(segment.keys_of(&docids).unwrap(), expected);
+        let mut probes: Vec<Vec<u8>> = vec![b"doc/".to_vec()];
+        probes.extend(expected.iter().cloned());
+        probes.push(b"zzz".to_vec());
+        let mut found = vec![None];
+        found.extend(docids.iter().map(|&n| Some(n)));
+        found.push(None);
+        assert_eq!(segment.docids_of(&probes).unwrap(), found);
+    }
+    assert_eq!(
+        segment.keys_of(&[segment.doc_count()]).err(),
+        Some(CorruptSegment::Order)
+    );
+    if segment.doc_count() > 1 {
+        assert_eq!(segment.keys_of(&[1, 0]).err(), Some(CorruptSegment::Order));
+    }
     for field in [BODY, TAGS] {
         let lengths: Vec<u32> = docs
             .iter()
