@@ -21,6 +21,8 @@ exclude_re = [
     'replace > with >= in ImpactsBuf::record',
     # `low` is at most 0x7F, so setting the continuation bit with `^` is the same as with `|`.
     'replace \| with \^ in write_leb128',
+    # The shifted gap's low bit is 0, so folding the tf flag in with `^` is the same as with `|`.
+    'replace \| with \^ in Layout::write_posting',
     # A landing at the cursor's own offset is the posting after the frontier, and `advance` only
     # jumps past a frontier below the target: dropping it there is what stepping over it does.
     "replace > with >= in Cursor<'a, L>::jump",

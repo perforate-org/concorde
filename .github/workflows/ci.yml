@@ -74,4 +74,6 @@ jobs:
         run: |
           git diff HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
           echo "MUTANTS_DIFF=--in-diff $RUNNER_TEMP/pr.diff" >> "$GITHUB_ENV"
-      - run: just mutants --shard ${{ matrix.shard }}/4 ${MUTANTS_DIFF:-}
+      # Round-robin, not slices: the mutants that hang the suite sit together in the source, and
+      # one slice drew most of them.
+      - run: just mutants --shard ${{ matrix.shard }}/4 --sharding round-robin ${MUTANTS_DIFF:-}
