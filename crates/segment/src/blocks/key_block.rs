@@ -10,6 +10,7 @@ use super::front::{FrontCoded, put_front_coded};
 use super::groups::{Groups, OFFSET_BYTES, locate, put_offset, starts_group};
 use crate::bytes::Cursor;
 use crate::error::{BuildError, CorruptSegment};
+use crate::key::Key;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -62,7 +63,7 @@ impl<'a> KeyGroups<'a> {
     /// # Errors
     ///
     /// [`CorruptSegment`] when its group is damaged.
-    pub(crate) fn key(&self, index: usize) -> Result<Option<Vec<u8>>, CorruptSegment> {
+    pub(crate) fn key(&self, index: usize) -> Result<Option<Key>, CorruptSegment> {
         if index >= self.groups.count() {
             return Ok(None);
         }
@@ -72,7 +73,7 @@ impl<'a> KeyGroups<'a> {
         for _ in 0..within {
             key = keys.next_key(&mut cursor)?;
         }
-        Ok(Some(key.to_vec()))
+        Ok(Some(Key::copied(key)))
     }
 
     /// The position of `key` in the block, or `None` when the block does not hold it.
@@ -93,8 +94,8 @@ impl<'a> KeyGroups<'a> {
         Ok(None)
     }
 
-    /// The keys at `indexes` (ascending), visited with their index, each group decoded at most
-    /// once from its start; indexes past the block's last are skipped.
+    /// The keys at `indexes` (ascending), visited with their index, each entry decoded at most
+    /// once; indexes past the block's last are skipped.
     ///
     /// # Errors
     ///
@@ -109,14 +110,26 @@ impl<'a> KeyGroups<'a> {
             if index >= self.groups.count() {
                 continue;
             }
-            let walk = self.walk_in(&mut walk, locate(index).0, |walk| walk.next <= index)?;
+            let (group, within) = locate(index);
+            // Decoding on from the walk costs no more than from the group's start: groups' entries
+            // follow one another, and a group's first key is whole.
+            let walk = match walk.take() {
+                Some(open)
+                    if index
+                        .checked_sub(open.next)
+                        .is_some_and(|ahead| ahead <= within) =>
+                {
+                    walk.insert(open)
+                }
+                _ => self.open(&mut walk, group)?,
+            };
             visit(index, walk.key_at(index)?);
         }
         Ok(())
     }
 
     /// The positions of `keys` (ascending) that the block holds, visited with the key's position
-    /// in `keys`; consecutive keys in one group share its decoding.
+    /// in `keys`. Keys in one group or in consecutive ones share one decoding.
     ///
     /// # Errors
     ///
@@ -129,49 +142,59 @@ impl<'a> KeyGroups<'a> {
         let mut walk: Option<Walk<'a>> = None;
         for (at, key) in keys {
             let key = key.as_ref();
-            // Ascending keys mostly stay in the group walked, past its key: one comparison instead
-            // of a search.
-            let group = match &walk {
-                Some(open)
-                    if open.keys.current().is_some_and(|current| current <= key)
-                        && self.groups.before_next(open.group, key)? =>
-                {
-                    open.group
+            // Ascending keys go on from the walk; one before it starts again.
+            let walk = match walk.take() {
+                Some(open) if open.keys.current().is_none_or(|current| current <= key) => {
+                    walk.insert(open)
                 }
-                _ => self.groups.search(key)?,
+                _ => self.open(&mut walk, self.groups.search(key)?)?,
             };
-            // A walk in the group that has not passed `key` goes on from where it is.
-            let walk = self.walk_in(&mut walk, group, |walk| {
-                walk.keys.current().is_none_or(|current| current <= key)
-            })?;
-            if let Some(index) = walk.seek(key, self.groups.range(group).end)? {
+            if let Some(index) = self.seek(walk, key)? {
                 visit(at, index);
             }
         }
         Ok(())
     }
 
-    /// The walk `walk` holds when it is in `group` and `usable`, else one opened at the start of
-    /// `group`.
-    fn walk_in<'w>(
+    /// Moves `walk` on to `key` and returns its block index when the block holds it: through the
+    /// walk's group, then into the group that can hold `key`, decoding on when that is the next.
+    fn seek(&self, walk: &mut Walk<'a>, key: &[u8]) -> Result<Option<usize>, CorruptSegment> {
+        loop {
+            match walk.seek(key, self.groups.range(walk.group).end)? {
+                Seek::Found(index) => return Ok(Some(index)),
+                Seek::Absent => return Ok(None),
+                Seek::Past => {}
+            }
+            let group = self.groups.search(key)?;
+            if group == walk.group {
+                return Ok(None);
+            }
+            if group == walk.group.saturating_add(1) {
+                walk.group = group;
+            } else {
+                *walk = self.walk_at(group)?;
+            }
+        }
+    }
+
+    /// A walk opened at the start of `group`, stored in `walk`.
+    fn open<'w>(
         &self,
         walk: &'w mut Option<Walk<'a>>,
         group: usize,
-        usable: impl FnOnce(&Walk<'a>) -> bool,
     ) -> Result<&'w mut Walk<'a>, CorruptSegment> {
-        if let Some(open) = walk.take()
-            && open.group == group
-            && usable(&open)
-        {
-            return Ok(walk.insert(open));
-        }
+        Ok(walk.insert(self.walk_at(group)?))
+    }
+
+    /// A walk at the start of `group`.
+    fn walk_at(&self, group: usize) -> Result<Walk<'a>, CorruptSegment> {
         let (cursor, keys, _) = self.groups.open(group)?;
-        Ok(walk.insert(Walk {
+        Ok(Walk {
             group,
             next: self.groups.range(group).start,
             cursor,
             keys,
-        }))
+        })
     }
 
     /// Every key in order, checking that groups start where the table says and the entries end
@@ -210,18 +233,38 @@ impl Walk<'_> {
         self.keys.next_key(&mut self.cursor)
     }
 
-    /// Decodes on to the first key at least `key`, stopping before block index `end`, and returns
-    /// the block index of `key` when that is the key it reached.
-    fn seek(&mut self, key: &[u8], end: usize) -> Result<Option<usize>, CorruptSegment> {
+    /// Decodes on to the first key at least `key`, stopping before block index `end`.
+    fn seek(&mut self, key: &[u8], end: usize) -> Result<Seek, CorruptSegment> {
         loop {
             if let Some(current) = self.keys.current().filter(|current| *current >= key) {
-                return Ok((current == key).then(|| self.next.saturating_sub(1)));
+                return Ok(Seek::reached(current.cmp(key), self.next.saturating_sub(1)));
             }
             if self.next >= end {
-                return Ok(None);
+                return Ok(Seek::Past);
             }
             let _passed = self.keys.next_key(&mut self.cursor)?;
             self.next = self.next.saturating_add(1);
+        }
+    }
+}
+
+/// Where a [`Walk`] seeking a key stopped.
+enum Seek {
+    /// At the key, with its block index.
+    Found(usize),
+    /// At a greater key: the block does not hold it.
+    Absent,
+    /// At the end of the range, every key decoded smaller.
+    Past,
+}
+
+impl Seek {
+    /// Stopped at a key at least the one sought, at block index `index`, which compares to it
+    /// as `ordering`.
+    const fn reached(ordering: Ordering, index: usize) -> Self {
+        match ordering {
+            Ordering::Equal => Self::Found(index),
+            Ordering::Less | Ordering::Greater => Self::Absent,
         }
     }
 }
@@ -269,7 +312,7 @@ mod tests {
             put_key_block(&mut bytes, &keys).unwrap();
             let block = KeyGroups::new(&bytes, &keys[0], count).unwrap();
             for (index, key) in keys.iter().enumerate() {
-                assert_eq!(block.key(index).unwrap().as_ref(), Some(key));
+                assert_eq!(block.key(index).unwrap().as_deref(), Some(key.as_slice()));
                 assert_eq!(block.position(key).unwrap(), Some(index));
                 let mut absent = key.clone();
                 absent.push(b'!');

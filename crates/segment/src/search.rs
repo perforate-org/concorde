@@ -10,6 +10,7 @@
 
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, LengthNorms};
+use crate::key::Key;
 use crate::postings::{Deletions, LiveReader};
 use crate::read::{FieldStats, Segment, TermPostings};
 use crate::source::Source;
@@ -17,7 +18,7 @@ use alloc::borrow::Cow;
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use concorde_index::{QueryList, topk_disjunctive_at_least};
-use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, Impacts, Norms};
+use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, Impacts, Norms, TermWeight};
 use core::cmp::Reverse;
 
 /// One segment as a query sees it: its image and its deleted documents.
@@ -68,7 +69,7 @@ pub struct Found {
     view: usize,
     docid: u32,
     score: u32,
-    key: Vec<u8>,
+    key: Key,
 }
 
 impl Found {
@@ -123,7 +124,7 @@ pub fn search<S: Source>(
     let bm25 = Bm25::new(params_for(spec, params), collection(views, field));
     let mut query = Query {
         field,
-        dfs: Vec::new(),
+        weights: Vec::new(),
         bm25: &bm25,
     };
     let found_terms = views
@@ -135,15 +136,16 @@ pub fn search<S: Source>(
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    query.dfs = (0..terms.len())
+    query.weights = (0..terms.len())
         .map(|at| {
-            found_terms.iter().fold(0u64, |sum, segment| {
+            let df = found_terms.iter().fold(0u64, |sum, segment| {
                 let df = segment
                     .get(at)
                     .and_then(Option::as_ref)
                     .map_or(0, TermPostings::df);
                 sum.saturating_add(u64::from(df))
-            })
+            });
+            bm25.weight(df)
         })
         .collect();
     let mut ranked: Vec<Ranked> = Vec::new();
@@ -227,13 +229,10 @@ fn with_keys<S: Source>(
 }
 
 /// The keys of `hits`, in their order, read a segment at a time in docid order.
-fn keys_of<S: Source>(
-    views: &[View<'_, S>],
-    hits: &[Ranked],
-) -> Result<Vec<Vec<u8>>, CorruptSegment> {
+fn keys_of<S: Source>(views: &[View<'_, S>], hits: &[Ranked]) -> Result<Vec<Key>, CorruptSegment> {
     let mut order: Vec<(usize, &Ranked)> = hits.iter().enumerate().collect();
     order.sort_unstable_by_key(|(_, hit)| (hit.view, hit.docid));
-    let mut keys: Vec<Vec<u8>> = alloc::vec![Vec::new(); hits.len()];
+    let mut keys: Vec<Key> = alloc::vec![Key::default(); hits.len()];
     for segment in order.chunk_by(|(_, a), (_, b)| a.view == b.view) {
         let view = segment
             .first()
@@ -260,7 +259,7 @@ fn merge_tied<S: Source>(
 ) -> Result<(), CorruptSegment> {
     let segments: Vec<&[Ranked]> = tied.chunk_by(|a, b| a.view == b.view).collect();
     // Each segment's next hit: its key, the segment, and its position there.
-    let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize, usize)>> = BinaryHeap::new();
+    let mut heads: BinaryHeap<Reverse<(Key, usize, usize)>> = BinaryHeap::new();
     for (at, hits) in segments.iter().enumerate() {
         if let Some(&hit) = hits.first() {
             heads.push(Reverse((key_of(views, hit)?, at, 0)));
@@ -287,7 +286,7 @@ fn merge_tied<S: Source>(
 }
 
 /// The key of `hit`.
-fn key_of<S: Source>(views: &[View<'_, S>], hit: Ranked) -> Result<Vec<u8>, CorruptSegment> {
+fn key_of<S: Source>(views: &[View<'_, S>], hit: Ranked) -> Result<Key, CorruptSegment> {
     let view = views.get(hit.view).ok_or(CorruptSegment::Order)?;
     view.segment.key(hit.docid)?.ok_or(CorruptSegment::Order)
 }
@@ -313,11 +312,11 @@ fn collection<S: Source>(views: &[View<'_, S>], field: FieldId) -> CollectionSta
     })
 }
 
-/// What every segment of one query shares: the field, each term's document frequency over all
-/// segments, and the weights.
+/// What every segment of one query shares: the field, each term's weight from its document
+/// frequency over all segments, and BM25's length factors.
 struct Query<'q> {
     field: FieldId,
-    dfs: Vec<u64>,
+    weights: Vec<TermWeight>,
     bm25: &'q Bm25,
 }
 
@@ -332,19 +331,21 @@ impl Query<'_> {
         floor: u32,
     ) -> Result<Vec<concorde_index::Hit>, CorruptSegment> {
         let norms = view.segment.norms(self.field);
-        let present: Vec<(&TermPostings<'_>, u64)> = postings
+        let present: Vec<(&TermPostings<'_>, TermWeight)> = postings
             .iter()
-            .zip(&self.dfs)
-            .filter_map(|(postings, &df)| postings.as_ref().map(|postings| (postings, df)))
+            .zip(&self.weights)
+            .filter_map(|(postings, &weight)| postings.as_ref().map(|postings| (postings, weight)))
             .collect();
         let tables: Vec<Cow<'_, [u8]>> = present
             .iter()
             .map(|(postings, _)| postings.impacts(norms))
             .collect::<Result<_, _>>()?;
         let mut lists = Vec::with_capacity(present.len());
-        for ((postings, df), table) in present.iter().zip(&tables) {
+        for ((postings, weight), table) in present.iter().zip(&tables) {
             let reader = LiveReader::new(postings.reader()?, view.deleted);
-            let scorer = self.bm25.term(*df, Norms::new(norms), Impacts::new(table)?);
+            let scorer = self
+                .bm25
+                .scorer(*weight, Norms::new(norms), Impacts::new(table)?);
             lists.push(QueryList::new(reader, scorer));
         }
         Ok(topk_disjunctive_at_least(&mut lists, k, floor)?)

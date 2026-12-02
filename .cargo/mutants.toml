@@ -30,10 +30,6 @@ exclude_re = [
     # starts are whole keys. The checks only choose the shorter decoding.
     "replace == with != in KeyGroups<'a>::walk_in",
     "replace <= with > in KeyGroups<'a>::positions",
-    # Re-searching the groups for every key finds the group the open walk is in; the reuse
-    # checks only skip that search.
-    "replace Groups<'a>::before_next -> Result<bool, CorruptSegment> with Ok\\(false\\)",
-    "replace match guard .* with false in KeyGroups<'a>::positions",
     # A block whose rest the live run covers, compacted posting by posting, keeps the same
     # postings: the check only copies them in one move.
     "replace LiveReader<'d, R>::run_covers -> bool with false",

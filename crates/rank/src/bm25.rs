@@ -122,6 +122,10 @@ pub struct Bm25 {
     length_factors: [u32; 256],
 }
 
+/// A query term's BM25 weight, `idf · (k1 + 1)`, from [`Bm25::weight`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermWeight(u32);
+
 impl Bm25 {
     /// BM25 with `params` over a field with statistics `stats`.
     #[must_use]
@@ -141,13 +145,32 @@ impl Bm25 {
     /// and block bounds from the term's `impacts`.
     #[must_use]
     pub fn term<'a>(&'a self, df: u64, norms: Norms<'a>, impacts: Impacts<'a>) -> Bm25Term<'a> {
+        self.scorer(self.weight(df), norms, impacts)
+    }
+
+    /// The weight of a term that `df` documents contain: what [`Self::scorer`] needs of `df`.
+    /// A query over several segments computes it once per term.
+    #[must_use]
+    pub fn weight(&self, df: u64) -> TermWeight {
         let weight = u64::from(self.k1.0)
             .saturating_add(u64::from(THOUSAND))
             .saturating_mul(self.idf(df))
             .checked_div(u64::from(THOUSAND))
             .unwrap_or(0);
+        TermWeight(u32::try_from(weight).unwrap_or(u32::MAX))
+    }
+
+    /// The scorer of a term of `weight`, reading document norms from `norms` and block bounds
+    /// from the term's `impacts`.
+    #[must_use]
+    pub const fn scorer<'a>(
+        &'a self,
+        weight: TermWeight,
+        norms: Norms<'a>,
+        impacts: Impacts<'a>,
+    ) -> Bm25Term<'a> {
         Bm25Term {
-            weight: u32::try_from(weight).unwrap_or(u32::MAX),
+            weight: weight.0,
             length_factors: &self.length_factors,
             norms,
             impacts,
@@ -191,15 +214,19 @@ fn length_factor(params: Bm25Params, avg_len: u128, norm: FieldNorm) -> u32 {
     let scaled = b
         .saturating_mul(u128::from(norm.len()))
         .saturating_mul(u128::from(SCORE_SCALE));
-    let factor = u128::from(params.k1.0)
+    let numerator = u128::from(params.k1.0)
         .saturating_mul(kept.saturating_add(scaled))
-        .saturating_mul(u128::from(SCORE_SCALE))
-        .checked_div(
-            u128::from(THOUSAND)
-                .saturating_mul(u128::from(THOUSAND))
-                .saturating_mul(avg_len),
-        )
-        .unwrap_or(0);
+        .saturating_mul(u128::from(SCORE_SCALE));
+    let denominator = u128::from(THOUSAND)
+        .saturating_mul(u128::from(THOUSAND))
+        .saturating_mul(avg_len);
+    // A 128-bit division is a long software routine in wasm; the operands mostly fit 64 bits.
+    let factor = match (u64::try_from(numerator), u64::try_from(denominator)) {
+        (Ok(numerator), Ok(denominator)) => {
+            numerator.checked_div(denominator).map_or(0, u128::from)
+        }
+        _ => numerator.checked_div(denominator).unwrap_or(0),
+    };
     u32::try_from(factor).unwrap_or(u32::MAX)
 }
 

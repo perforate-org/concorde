@@ -6,7 +6,9 @@ pub const fn concorde_rank::B::thousandths(self) -> u32
 pub struct concorde_rank::Bm25
 impl concorde_rank::Bm25
 pub fn concorde_rank::Bm25::new(concorde_rank::Bm25Params, concorde_rank::CollectionStats) -> Self
+pub const fn concorde_rank::Bm25::scorer<'a>(&'a self, concorde_rank::TermWeight, concorde_rank::Norms<'a>, concorde_rank::Impacts<'a>) -> concorde_rank::Bm25Term<'a>
 pub fn concorde_rank::Bm25::term<'a>(&'a self, u64, concorde_rank::Norms<'a>, concorde_rank::Impacts<'a>) -> concorde_rank::Bm25Term<'a>
+pub fn concorde_rank::Bm25::weight(&self, u64) -> concorde_rank::TermWeight
 pub struct concorde_rank::Bm25Params
 impl concorde_rank::Bm25Params
 pub const fn concorde_rank::Bm25Params::b(self) -> concorde_rank::B
@@ -70,4 +72,5 @@ pub struct concorde_rank::Norms<'a>
 impl<'a> concorde_rank::Norms<'a>
 pub fn concorde_rank::Norms<'a>::get(self, u32) -> concorde_rank::FieldNorm
 pub const fn concorde_rank::Norms<'a>::new(&'a [u8]) -> Self
+pub struct concorde_rank::TermWeight(_)
 pub const concorde_rank::SCORE_SCALE: u32
