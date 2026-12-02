@@ -281,7 +281,7 @@ impl<'a, L: Fixed> Cursor<'a, L> {
                 offset = offset.saturating_add(used);
                 posting
             } else {
-                (self.offset, self.prev) = (offset, prev);
+                (self.offset, self.prev, self.pos) = (offset, prev, pos);
                 let posting = self.decode_checked()?;
                 offset = self.offset;
                 posting
