@@ -11,8 +11,9 @@ use concorde_index::Posting;
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, Norms};
 use concorde_segment::{
     Analyzer, BuildError, CorruptSegment, DeletedDocs, Document, FieldId, FieldSpec, Frequencies,
-    LengthNorms, Merge, MergeError, Progress, Schema, Segment, SegmentWriter, Source, Spool,
-    SpoolError, Stream, View, merge, search,
+    LengthNorms, Merge, MergeError, Phrase, PhraseError, PositionLists, Positions, Progress,
+    Schema, Segment, SegmentWriter, Source, Spool, SpoolError, Stream, View, merge, search,
+    search_phrase,
 };
 use proptest::prelude::*;
 extern crate alloc;
@@ -23,10 +24,14 @@ use core::cell::Cell;
 
 const BODY: FieldId = FieldId::new(0);
 const TAGS: FieldId = FieldId::new(7);
+/// The field that keeps positions.
+const TEXT: FieldId = FieldId::new(4);
+const FIELDS: [FieldId; 3] = [BODY, TEXT, TAGS];
 
 fn schema() -> Schema {
     Schema::new([
         FieldSpec::new(BODY, Analyzer::new(1, 1)),
+        FieldSpec::new(TEXT, Analyzer::new(1, 1)).with_positions(Positions::Kept),
         FieldSpec::new(TAGS, Analyzer::new(2, 3))
             .with_frequencies(Frequencies::Omitted)
             .with_norms(LengthNorms::Omitted),
@@ -40,6 +45,8 @@ struct Doc {
     key: Vec<u8>,
     body: Vec<String>,
     tags: Vec<String>,
+    /// Units at consecutive positions, the first at 0.
+    text: Vec<String>,
 }
 
 impl Doc {
@@ -47,24 +54,48 @@ impl Doc {
         let mut document = Document::new(self.key.clone());
         document.add(BODY, &self.body);
         document.add(TAGS, &self.tags);
+        // Half the text one unit at a time, the rest at explicit positions: both continue.
+        let (first, second) = self.text.split_at(self.text.len() >> 1);
+        for unit in first {
+            document.add(TEXT, [unit]);
+        }
+        document.add_at(TEXT, (u32::try_from(first.len()).unwrap()..).zip(second));
         document
     }
 
     fn units(&self, field: FieldId) -> &[String] {
-        if field == BODY {
-            &self.body
-        } else {
-            &self.tags
+        match field {
+            BODY => &self.body,
+            TEXT => &self.text,
+            _ => &self.tags,
         }
     }
 
     /// The frequency the segment stores: capped at 255, and 1 for a field without frequencies.
     fn stored_tf(&self, field: FieldId, term: &str) -> u8 {
-        if field == BODY {
-            u8::try_from(self.tf(field, term).min(255)).unwrap()
-        } else {
+        if field == TAGS {
             1
+        } else {
+            u8::try_from(self.tf(field, term).min(255)).unwrap()
         }
+    }
+
+    /// Where `term` occurs in `field`.
+    fn positions(&self, field: FieldId, term: &str) -> Vec<u32> {
+        (0u32..)
+            .zip(self.units(field))
+            .filter(|(_, unit)| *unit == term)
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    /// Whether the text holds `phrase` as consecutive units.
+    fn holds(&self, phrase: &[String]) -> bool {
+        !phrase.is_empty()
+            && self
+                .text
+                .windows(phrase.len())
+                .any(|window| window == phrase)
     }
 
     fn tf(&self, field: FieldId, term: &str) -> u32 {
@@ -102,10 +133,13 @@ fn sorted(docs: &[Doc]) -> Vec<Doc> {
 
 fn doc_strategy(keys: u32, vocab: usize) -> impl Strategy<Value = Doc> {
     let words = proptest::collection::vec(0..vocab, 0..12);
-    (0..keys, words.clone(), words).prop_map(|(key, body, tags)| Doc {
+    // A small vocabulary, so phrases recur.
+    let text = proptest::collection::vec(0..vocab.min(4), 0..16);
+    (0..keys, words.clone(), words, text).prop_map(|(key, body, tags, text)| Doc {
         key: format!("doc/{key}").into_bytes(),
         body: body.into_iter().map(|w| format!("w{w}")).collect(),
         tags: tags.into_iter().map(|w| format!("t{w}")).collect(),
+        text: text.into_iter().map(|w| format!("p{w}")).collect(),
     })
 }
 
@@ -163,7 +197,7 @@ fn assert_reads_back(image: &[u8], docs: &[Doc]) {
     if segment.doc_count() > 1 {
         assert_eq!(segment.keys_of(&[1, 0]).err(), Some(CorruptSegment::Order));
     }
-    for field in [BODY, TAGS] {
+    for field in FIELDS {
         let lengths: Vec<u32> = docs
             .iter()
             .map(|d| u32::try_from(d.units(field).len()).unwrap())
@@ -190,6 +224,18 @@ fn assert_reads_back(image: &[u8], docs: &[Doc]) {
             let postings = segment.term(field, term.as_bytes()).unwrap().unwrap();
             assert_eq!(wide(postings.df()), expected.len());
             assert_eq!(postings.postings().unwrap(), expected, "{term}");
+            let positions = postings.positions().unwrap();
+            assert_eq!(positions.is_some(), field == TEXT);
+            let read: Vec<Vec<u32>> = positions.iter().flat_map(every_entry).collect();
+            let wanted: Vec<Vec<u32>> = expected
+                .iter()
+                .filter(|_| field == TEXT)
+                .map(|posting| {
+                    let doc = docs.get(wide(posting.docid())).unwrap();
+                    doc.positions(field, term)
+                })
+                .collect();
+            assert_eq!(read, wanted, "{term}");
         }
         assert!(segment.term(field, b"absent").unwrap().is_none());
     }
@@ -204,12 +250,25 @@ fn oracle(
     terms: &[&str],
     k: usize,
 ) -> Vec<(u32, Vec<u8>)> {
+    oracle_where(segments, field, terms, k, |doc| {
+        terms.iter().any(|t| doc.tf(field, t) > 0)
+    })
+}
+
+/// [`oracle`] over the live documents `matches` accepts.
+fn oracle_where(
+    segments: &[(Vec<Doc>, BTreeSet<Vec<u8>>)],
+    field: FieldId,
+    terms: &[&str],
+    k: usize,
+    matches: impl Fn(&Doc) -> bool,
+) -> Vec<(u32, Vec<u8>)> {
     let docs: Vec<&Doc> = segments.iter().flat_map(|(docs, _)| docs).collect();
     let total: u64 = docs.iter().map(|d| long(d.units(field).len())).sum();
-    let params = if field == BODY {
-        Bm25Params::default()
-    } else {
+    let params = if field == TAGS {
         Bm25Params::new(Bm25Params::default().k1(), B::from_thousandths(0).unwrap())
+    } else {
+        Bm25Params::default()
     };
     let bm25 = Bm25::new(params, CollectionStats::new(long(docs.len()), total));
     let empty = Impacts::new(&[]).unwrap();
@@ -221,7 +280,7 @@ fn oracle(
             .map(|d| FieldNorm::from_len(u32::try_from(d.units(field).len()).unwrap()).to_byte())
             .collect();
         for (docid, doc) in (0u32..).zip(&segment) {
-            if deleted.contains(&doc.key) || terms.iter().all(|t| doc.tf(field, t) == 0) {
+            if deleted.contains(&doc.key) || !matches(doc) {
                 continue;
             }
             let score = terms
@@ -259,6 +318,7 @@ fn large_segments_span_blocks_and_store_impacts() {
                 })
                 .collect(),
             tags: vec![format!("t{}", n % 3)],
+            text: vec![],
         })
         .collect();
     let image = write(&docs);
@@ -302,6 +362,7 @@ fn copying_sources_read_only_what_a_query_needs() {
             key: format!("k{n:05}").into_bytes(),
             body: vec![format!("w{}", n % 4000), format!("{:0>30}", n)],
             tags: vec![],
+            text: vec![],
         })
         .collect();
     let image = write(&docs);
@@ -365,6 +426,7 @@ fn writer_and_schema_errors() {
         key: key.to_vec(),
         body: vec![],
         tags: vec![],
+        text: vec![],
     };
     assert_reads_back(&image, &[empty(b"a"), empty(b"c")]);
     assert_eq!(merge::<&[u8]>(&[]), Err(MergeError::NoInputs));
@@ -401,11 +463,13 @@ fn out_of_order_entries_are_errors() {
             key: b"kq1".to_vec(),
             body: vec!["zx1".into()],
             tags: vec![],
+            text: vec![],
         },
         Doc {
             key: b"kq2".to_vec(),
             body: vec!["zx2".into()],
             tags: vec![],
+            text: vec![],
         },
     ];
     let image = write(&docs);
@@ -437,6 +501,7 @@ fn hits_of_several_segments_order_by_score_before_key() {
         key: key.to_vec(),
         body: body.iter().map(|unit| (*unit).to_owned()).collect(),
         tags: vec![],
+        text: vec![],
     };
     // The lower key scores lower: a long document in the first segment, a short one in the
     // second. Equal scores, one per segment, then order by key.
@@ -460,6 +525,92 @@ fn hits_of_several_segments_order_by_score_before_key() {
             .collect::<Vec<_>>(),
         [&b"b"[..]]
     );
+}
+
+#[test]
+fn phrases_need_positions_and_respect_the_analyzer_positions() {
+    let doc = |key: &[u8], text: &[&str]| Doc {
+        key: key.to_vec(),
+        body: text.iter().map(|unit| (*unit).to_owned()).collect(),
+        tags: vec![],
+        text: text.iter().map(|unit| (*unit).to_owned()).collect(),
+    };
+    let image = write(&[doc(b"a", &["x", "y", "z"]), doc(b"b", &["y", "x"])]);
+    let segment = Segment::open(&image).unwrap();
+    let none = DeletedDocs::new();
+    let views = [View::new(&segment, &none)];
+    let keys = |phrase: &Phrase| -> Vec<Vec<u8>> {
+        search_phrase(&views, TEXT, phrase, Bm25Params::default(), 10)
+            .unwrap()
+            .iter()
+            .map(|found| found.key().to_vec())
+            .collect()
+    };
+    assert_eq!(keys(&Phrase::consecutive(["x", "y"])), [b"a".to_vec()]);
+    assert_eq!(keys(&Phrase::consecutive(["y", "x"])), [b"b".to_vec()]);
+    // A gap of one position between x and z.
+    assert_eq!(keys(&Phrase::new([(10, "x"), (12, "z")])), [b"a".to_vec()]);
+    assert!(keys(&Phrase::consecutive(["x", "z"])).is_empty());
+    assert!(keys(&Phrase::consecutive(["x", "absent"])).is_empty());
+    assert!(keys(&Phrase::consecutive::<&str>([])).is_empty());
+    assert!(
+        search_phrase(
+            &views,
+            TEXT,
+            &Phrase::consecutive(["x"]),
+            Bm25Params::default(),
+            0
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        search_phrase(
+            &views,
+            FieldId::new(5),
+            &Phrase::consecutive(["x"]),
+            Bm25Params::default(),
+            3
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let refused = search_phrase(
+        &views,
+        BODY,
+        &Phrase::consecutive(["x"]),
+        Bm25Params::default(),
+        3,
+    );
+    assert_eq!(refused, Err(PhraseError::NoPositions(BODY)));
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "field 0 keeps no positions"
+    );
+    assert_eq!(
+        PhraseError::Corrupt(CorruptSegment::Checksum).to_string(),
+        "segment checksum mismatch"
+    );
+    // Units an analyzer places at one position (a word and its parts) all match there.
+    let mut document = Document::new(*b"c");
+    document.add_at(TEXT, [(0, "tokyo"), (0, "to"), (1, "kyo"), (2, "tower")]);
+    let mut writer = SegmentWriter::new(schema());
+    writer.add(document).unwrap();
+    let image = writer.finish().unwrap();
+    let segment = Segment::open(&image).unwrap();
+    let views = [View::new(&segment, &none)];
+    let matches = |phrase: &Phrase| {
+        search_phrase(&views, TEXT, phrase, Bm25Params::default(), 1)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(matches(&Phrase::consecutive(["tokyo", "kyo"])), 1);
+    assert_eq!(
+        matches(&Phrase::new([(0, "to"), (0, "tokyo"), (2, "tower")])),
+        1
+    );
+    assert_eq!(matches(&Phrase::consecutive(["tokyo", "tower"])), 0);
+    assert_eq!(segment.lengths(TEXT).unwrap(), [4]);
 }
 
 #[test]
@@ -505,13 +656,14 @@ fn damaged_headers_are_errors() {
         key: b"a".to_vec(),
         body: vec!["x".into()],
         tags: vec![],
+        text: vec![],
     }]);
     assert_eq!(
         Segment::open(&[][..]).unwrap_err(),
         CorruptSegment::BadMagic
     );
     // The header follows the sections: 62 bytes, then 35 per field, then the 14-byte footer.
-    let header = image.len() - 14 - (62 + 35 * 2);
+    let header = image.len() - 14 - (62 + 35 * 3);
     let mut format = image.clone();
     format[header + 4] = 9;
     assert_eq!(
@@ -519,12 +671,12 @@ fn damaged_headers_are_errors() {
         CorruptSegment::UnsupportedFormat { format: 9 }
     );
     let mut options = image.clone();
-    options[header + 62 + 2] = 1 << 2;
+    options[header + 62 + 2] = 1 << 3;
     assert_eq!(
         Segment::open(&options).unwrap_err(),
         CorruptSegment::UnsupportedOptions {
             field: BODY,
-            options: 1 << 2
+            options: 1 << 3
         }
     );
     let mut flipped = image.clone();
@@ -533,7 +685,7 @@ fn damaged_headers_are_errors() {
     let segment = Segment::open(&flipped).unwrap();
     assert_eq!(segment.verify(), Err(CorruptSegment::Checksum));
     let mut footer = image.clone();
-    footer[image.len() - 14] = 3;
+    footer[image.len() - 14] = 2;
     assert!(Segment::open(&footer).is_err());
     let mut longer = image;
     longer.insert(0, 0);
@@ -675,6 +827,9 @@ fn merges_stopped_at_every_question_write_what_the_writer_writes() {
                             .map(|w| format!("w{}", (n * 31 + w * 17 + input) % 900))
                             .collect(),
                         tags: (0..(n % 3)).map(|t| format!("t{}", (n + t) % 5)).collect(),
+                        text: (0..=(n % 5))
+                            .map(|w| format!("p{}", (n + w * input) % 40))
+                            .collect(),
                     }
                 })
                 .collect();
@@ -713,6 +868,7 @@ fn merges_refuse_other_inputs_damaged_states_and_full_storage() {
         key: key.as_bytes().to_vec(),
         body: vec!["x".into(), "y".into()],
         tags: vec![],
+        text: vec![],
     };
     let (a, b) = (write(&[doc("a"), doc("b")]), write(&[doc("c")]));
     let (a, b) = (Segment::open(&a).unwrap(), Segment::open(&b).unwrap());
@@ -869,6 +1025,61 @@ proptest! {
     }
 
     #[test]
+    fn phrase_search_ranks_the_documents_holding_the_phrase(
+        segments in proptest::collection::vec(
+            (docs_strategy(30, 6, 40), proptest::collection::vec(any::<bool>(), 40)),
+            1..4,
+        ),
+        phrase in proptest::collection::vec(0usize..4, 1..4),
+        k in 1usize..12,
+    ) {
+        let segments: Vec<(Vec<Doc>, BTreeSet<Vec<u8>>)> = segments
+            .into_iter()
+            .enumerate()
+            .map(|(at, (docs, deleted))| {
+                let docs: Vec<Doc> = docs
+                    .into_iter()
+                    .map(|mut d| {
+                        d.key.insert(0, b'a' + u8::try_from(at).unwrap());
+                        d
+                    })
+                    .collect();
+                let gone = sorted(&docs)
+                    .into_iter()
+                    .zip(deleted)
+                    .filter(|(_, deleted)| *deleted)
+                    .map(|(d, _)| d.key)
+                    .collect();
+                (docs, gone)
+            })
+            .collect();
+        let images: Vec<Vec<u8>> = segments.iter().map(|(docs, _)| write(docs)).collect();
+        let opened: Vec<Segment<&Vec<u8>>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
+        let deletions: Vec<DeletedDocs> = opened
+            .iter()
+            .zip(&segments)
+            .map(|(s, (_, gone))| gone.iter().map(|key| s.docid(key).unwrap().unwrap()).collect())
+            .collect();
+        let views: Vec<View<'_, &Vec<u8>>> = opened.iter().zip(&deletions).map(|(s, d)| View::new(s, d)).collect();
+        let words: Vec<String> = phrase.iter().map(|w| format!("p{w}")).collect();
+        let found = search_phrase(
+            &views,
+            TEXT,
+            &Phrase::consecutive(&words),
+            Bm25Params::default(),
+            k,
+        )
+        .unwrap();
+        let got: Vec<(u32, Vec<u8>)> = found.iter().map(|f| (f.score(), f.key().to_vec())).collect();
+        let distinct: BTreeSet<&str> = words.iter().map(String::as_str).collect();
+        let distinct: Vec<&str> = distinct.into_iter().collect();
+        prop_assert_eq!(
+            got,
+            oracle_where(&segments, TEXT, &distinct, k, |doc| doc.holds(&words))
+        );
+    }
+
+    #[test]
     fn damaged_images_are_errors_not_panics(
         docs in docs_strategy(300, 40, 300),
         flips in proptest::collection::vec((any::<usize>(), any::<u8>()), 1..4),
@@ -888,6 +1099,28 @@ proptest! {
     }
 }
 
+/// The positions of every posting of `lists`, in list order.
+fn every_entry(lists: &PositionLists<'_>) -> Vec<Vec<u32>> {
+    let mut out = Vec::new();
+    (0..lists.len())
+        .map(|index| {
+            lists.get(index, &mut out).unwrap();
+            out.clone()
+        })
+        .collect()
+}
+
+/// Reads the positions of `postings`, if any, ignoring the errors.
+fn read_positions(postings: &concorde_segment::TermPostings<'_>) {
+    let Ok(Some(positions)) = postings.positions() else {
+        return;
+    };
+    let mut out = Vec::new();
+    for index in 0..positions.len().min(300) {
+        let _positions = positions.get(index, &mut out);
+    }
+}
+
 /// Reads everything a caller can read from `image`, ignoring the errors.
 fn exercise(image: &[u8]) {
     let Ok(segment) = Segment::open(image) else {
@@ -899,12 +1132,18 @@ fn exercise(image: &[u8]) {
             let _found = segment.docid(&key);
         }
     }
-    for field in [BODY, TAGS] {
+    for field in FIELDS {
         let _lengths = segment.lengths(field);
         for word in 0..40 {
-            let term = format!("{}{word}", if field == BODY { "w" } else { "t" });
+            let prefix = match field {
+                BODY => "w",
+                TEXT => "p",
+                _ => "t",
+            };
+            let term = format!("{prefix}{word}");
             if let Ok(Some(postings)) = segment.term(field, term.as_bytes()) {
                 let _postings = postings.postings();
+                read_positions(&postings);
             }
         }
         let none = DeletedDocs::new();
@@ -918,5 +1157,13 @@ fn exercise(image: &[u8]) {
         );
     }
     let none = DeletedDocs::new();
-    let _merged = merge(&[View::new(&segment, &none)]);
+    let views = [View::new(&segment, &none)];
+    let _phrase = search_phrase(
+        &views,
+        TEXT,
+        &Phrase::consecutive(["p1", "p2"]),
+        Bm25Params::default(),
+        5,
+    );
+    let _merged = merge(&views);
 }

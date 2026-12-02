@@ -4,7 +4,8 @@ use super::{Fingerprint, Work, tied_at_least};
 use crate::blocks::TermLists;
 use crate::bytes::{Cursor, put_len};
 use crate::error::{CorruptSegment, MergeError};
-use crate::field::FieldSpec;
+use crate::field::{FieldSpec, Positions};
+use crate::postings::PositionsWriter;
 use crate::read::Segment;
 use crate::source::{Source, Spool};
 use crate::write::build::{Pace, TermStage};
@@ -46,6 +47,7 @@ pub(super) fn merge_terms<S: Source, P: Spool + ?Sized, F: FnMut() -> bool>(
         .map(|(view, &cursor)| TermReader::new(view.segment(), cursor))
         .collect::<Result<Vec<_>, _>>()?;
     let mut postings: Vec<Posting> = Vec::new();
+    let mut positions = PositionsWriter::default();
     let finished = loop {
         let tied = tied_at_least(&readers, TermReader::head);
         let Some(key) = tied
@@ -56,9 +58,18 @@ pub(super) fn merge_terms<S: Source, P: Spool + ?Sized, F: FnMut() -> bool>(
         else {
             break true;
         };
-        let read = gather(&mut readers, &tied, remap, &mut postings)?;
+        let keeps = tied
+            .first()
+            .and_then(|&at| readers.get(at))
+            .map_or(Positions::Omitted, TermReader::positions_kept);
+        let read = match keeps {
+            Positions::Omitted => gather(&mut readers, &tied, remap, &mut postings)?,
+            Positions::Kept => {
+                gather_positions(&mut readers, &tied, remap, &mut postings, &mut positions)?
+            }
+        };
         if !postings.is_empty() {
-            stage.push(work.spool, &key, &postings)?;
+            stage.push(work.spool, &key, &postings, &positions)?;
         }
         if !work
             .pace
@@ -99,6 +110,49 @@ fn gather<S: Source>(
     // Each input's docids keep their order; inputs interleave. A run already in order sorts in
     // one pass.
     postings.sort_unstable_by_key(|posting| posting.docid());
+    Ok(read)
+}
+
+/// [`gather`] for a field that keeps positions: `positions` gets each posting's entry, copied as
+/// stored.
+fn gather_positions<S: Source>(
+    readers: &mut [TermReader<'_, S>],
+    tied: &[usize],
+    remap: &Remap,
+    postings: &mut Vec<Posting>,
+    positions: &mut PositionsWriter,
+) -> Result<u32, MergeError> {
+    // Each kept posting, renumbered, with where its entry is in `entries`.
+    let mut kept: Vec<(Posting, usize, usize)> = Vec::new();
+    let mut entries: Vec<u8> = Vec::new();
+    let mut read = 0u32;
+    for &at in tied {
+        let Some(reader) = readers.get_mut(at) else {
+            continue;
+        };
+        let (list, stored) = reader.postings_with_positions()?;
+        read = read.saturating_add(u32::try_from(list.len()).unwrap_or(u32::MAX));
+        let stored = stored.ok_or(CorruptSegment::Order)?;
+        let mut stored = stored.entries();
+        for posting in &list {
+            let entry = stored.next().ok_or(CorruptSegment::Order)??;
+            if let Some(new) = remap.get(at, posting.docid()) {
+                kept.push((Posting::new(new, posting.tf()), entries.len(), entry.len()));
+                entries.extend_from_slice(entry);
+            }
+        }
+        reader.advance()?;
+    }
+    kept.sort_unstable_by_key(|(posting, _, _)| posting.docid());
+    postings.clear();
+    positions.clear();
+    for &(posting, start, len) in &kept {
+        postings.push(posting);
+        let entry = entries
+            .get(start..start.saturating_add(len))
+            .ok_or(CorruptSegment::Order)?;
+        positions.push_stored(entry)?;
+    }
     Ok(read)
 }
 
@@ -151,6 +205,24 @@ impl<'a, S: Source> TermReader<'a, S> {
             return Ok(Vec::new());
         };
         self.segment.postings_of(lists, spec)?.postings()
+    }
+
+    /// Whether the cursor's term keeps positions.
+    fn positions_kept(&self) -> Positions {
+        self.entries
+            .get(self.cursor.entry)
+            .map_or(Positions::Omitted, |(_, spec, _)| spec.positions())
+    }
+
+    /// The cursor's postings and their positions.
+    fn postings_with_positions(
+        &self,
+    ) -> Result<(Vec<Posting>, Option<crate::postings::PositionLists<'a>>), CorruptSegment> {
+        let Some(&(_, spec, lists)) = self.entries.get(self.cursor.entry) else {
+            return Ok((Vec::new(), None));
+        };
+        let postings = self.segment.postings_of(lists, spec)?;
+        Ok((postings.postings()?, postings.positions()?))
     }
 
     /// Moves to the next term.

@@ -8,9 +8,9 @@
 
 use super::front::{FrontCoded, put_front_coded};
 use super::groups::{Groups, OFFSET_BYTES, Past, locate, put_offset, starts_group};
+use super::key::Key;
 use crate::bytes::{Cursor, compare};
 use crate::error::{BuildError, CorruptSegment};
-use crate::key::Key;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 

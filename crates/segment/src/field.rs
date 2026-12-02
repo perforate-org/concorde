@@ -1,7 +1,8 @@
 //! Fields: what a segment indexes and how. Each field has its own terms, statistics and options.
 //!
-//! The options are stored in one byte per field. Bits this version does not know make an image
-//! unreadable rather than misread: positions (bit 2) are reserved for phrase queries.
+//! The options are stored in one byte per field: bit 0 drops frequencies, bit 1 drops norms and
+//! bit 2 keeps positions. Bits this version does not know make an image unreadable rather than
+//! misread.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -44,6 +45,18 @@ pub enum LengthNorms {
     Omitted,
 }
 
+/// Whether a field's postings carry where in the field each occurrence stands, for phrase
+/// queries. Positions cost about as much as the postings themselves, so a field keeps them only
+/// when asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Positions {
+    /// Each posting stores the positions of the term's occurrences.
+    Kept,
+    /// Postings store no positions.
+    Omitted,
+}
+
 /// The analyzer whose terms a field holds. Segments analyzed differently do not mix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Analyzer {
@@ -73,17 +86,20 @@ pub struct FieldSpec {
     analyzer: Analyzer,
     frequencies: Frequencies,
     norms: LengthNorms,
+    positions: Positions,
 }
 
 /// Option bit: postings without frequencies.
 const NO_FREQUENCIES: u8 = 1;
 /// Option bit: no length norms.
 const NO_NORMS: u8 = 1 << 1;
-/// Every option bit this version reads. Bit 2 (positions) is reserved.
-const KNOWN: u8 = 0b11;
+/// Option bit: postings with positions.
+const POSITIONS: u8 = 1 << 2;
+/// Every option bit this version reads.
+const KNOWN: u8 = NO_FREQUENCIES | NO_NORMS | POSITIONS;
 
 impl FieldSpec {
-    /// Field `id` analyzed by `analyzer`, with frequencies and norms kept.
+    /// Field `id` analyzed by `analyzer`, with frequencies and norms kept and no positions.
     #[must_use]
     pub const fn new(id: FieldId, analyzer: Analyzer) -> Self {
         Self {
@@ -91,6 +107,7 @@ impl FieldSpec {
             analyzer,
             frequencies: Frequencies::Kept,
             norms: LengthNorms::Kept,
+            positions: Positions::Omitted,
         }
     }
 
@@ -107,6 +124,12 @@ impl FieldSpec {
     #[must_use]
     pub const fn with_norms(self, norms: LengthNorms) -> Self {
         Self { norms, ..self }
+    }
+
+    /// The same field with `positions`.
+    #[must_use]
+    pub const fn with_positions(self, positions: Positions) -> Self {
+        Self { positions, ..self }
     }
 
     /// The field's number.
@@ -133,14 +156,27 @@ impl FieldSpec {
         self.norms
     }
 
+    /// Whether postings carry positions.
+    #[must_use]
+    pub const fn positions(self) -> Positions {
+        self.positions
+    }
+
     /// The option byte stored for the field.
     pub(crate) const fn options(self) -> u8 {
-        match (self.frequencies, self.norms) {
-            (Frequencies::Kept, LengthNorms::Kept) => 0,
-            (Frequencies::Omitted, LengthNorms::Kept) => NO_FREQUENCIES,
-            (Frequencies::Kept, LengthNorms::Omitted) => NO_NORMS,
-            (Frequencies::Omitted, LengthNorms::Omitted) => KNOWN,
-        }
+        let frequencies = match self.frequencies {
+            Frequencies::Kept => 0,
+            Frequencies::Omitted => NO_FREQUENCIES,
+        };
+        let norms = match self.norms {
+            LengthNorms::Kept => 0,
+            LengthNorms::Omitted => NO_NORMS,
+        };
+        let positions = match self.positions {
+            Positions::Kept => POSITIONS,
+            Positions::Omitted => 0,
+        };
+        frequencies | norms | positions
     }
 
     /// The field stored with option byte `options`, or `None` when it sets an unknown bit.
@@ -158,11 +194,17 @@ impl FieldSpec {
         } else {
             LengthNorms::Omitted
         };
+        let positions = if options & POSITIONS == 0 {
+            Positions::Omitted
+        } else {
+            Positions::Kept
+        };
         Some(Self {
             id,
             analyzer,
             frequencies,
             norms,
+            positions,
         })
     }
 }
@@ -240,12 +282,14 @@ mod tests {
     #[test]
     fn options_round_trip_and_unknown_bits_are_refused() {
         let base = FieldSpec::new(FieldId::new(3), Analyzer::new(2, 7));
-        for frequencies in [Frequencies::Kept, Frequencies::Omitted] {
-            for norms in [LengthNorms::Kept, LengthNorms::Omitted] {
-                let spec = base.with_frequencies(frequencies).with_norms(norms);
-                let back = FieldSpec::from_options(spec.id(), spec.analyzer(), spec.options());
-                assert_eq!(back, Some(spec));
-            }
+        for options in 0..8u8 {
+            let spec = FieldSpec::from_options(base.id(), base.analyzer(), options).unwrap();
+            assert_eq!(spec.options(), options);
+            let rebuilt = base
+                .with_frequencies(spec.frequencies())
+                .with_norms(spec.norms())
+                .with_positions(spec.positions());
+            assert_eq!(rebuilt, spec);
         }
         assert_eq!(base.options(), 0);
         let both = base
@@ -253,13 +297,14 @@ mod tests {
             .with_norms(LengthNorms::Omitted);
         assert_eq!(both.options(), 0b11);
         assert_eq!(base.with_norms(LengthNorms::Omitted).options(), 0b10);
+        assert_eq!(base.with_positions(Positions::Kept).options(), 0b100);
         assert_eq!(
             DuplicateField(FieldId::new(4)).to_string(),
             "field 4 listed twice"
         );
         assert_eq!(DuplicateField(FieldId::new(4)).field(), FieldId::new(4));
         assert_eq!(
-            FieldSpec::from_options(base.id(), base.analyzer(), 1 << 2),
+            FieldSpec::from_options(base.id(), base.analyzer(), 1 << 3),
             None
         );
         assert_eq!(

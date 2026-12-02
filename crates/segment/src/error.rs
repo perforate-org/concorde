@@ -46,7 +46,7 @@ pub enum CorruptSegment {
         /// The image's version.
         format: u16,
     },
-    /// A field sets an option bit this reader does not know (positions are reserved).
+    /// A field sets an option bit this reader does not know.
     UnsupportedOptions {
         /// The field.
         field: FieldId,
@@ -115,7 +115,8 @@ pub enum BuildError {
     DuplicateKey(alloc::vec::Vec<u8>),
     /// The segment would hold more documents than a `u32` docid counts.
     TooManyDocuments,
-    /// A key or dictionary block's groups would start past a 32-bit offset.
+    /// A key or dictionary block's groups, or a term's blocks of positions, would start past
+    /// a 32-bit offset.
     BlockTooLarge,
     /// A posting list cannot be encoded (it would outgrow its layout's 32-bit offsets).
     Postings(EncodeError),

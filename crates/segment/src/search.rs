@@ -8,9 +8,13 @@
 //! within a segment, so that is the driver's own tie-break, extended across segments. Keys are
 //! read only for the hits returned.
 
+mod phrase;
+
+pub use phrase::{Phrase, PhraseError, search_phrase};
+
+use crate::blocks::Key;
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, LengthNorms};
-use crate::key::Key;
 use crate::postings::{Deletions, LiveReader};
 use crate::read::{FieldStats, Segment, TermPostings};
 use crate::source::Source;
