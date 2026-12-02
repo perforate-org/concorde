@@ -9,10 +9,11 @@
 //! - [`SegmentWriter`] turns [`Document`]s (already analyzed: a key and units per field) into an
 //!   image. Docids follow key order, so a key is found by binary search and merges renumber
 //!   documents monotonically.
-//! - [`Segment`] reads an image: field statistics, a term's postings, a docid's key and a key's
-//!   docid.
+//! - [`Segment`] reads an image: field statistics, a term's postings (and their positions, for a
+//!   field that keeps them), a docid's key and a key's docid.
 //! - [`search()`] ranks the live documents of several segments together with BM25 from
-//!   `concorde-rank`, summing statistics over the segments, deleted documents included.
+//!   `concorde-rank`, summing statistics over the segments, deleted documents included;
+//!   [`search_phrase()`] ranks those holding a [`Phrase`].
 //! - [`merge()`] writes the live documents of several segments as one, byte for byte the image the
 //!   writer gives for them. [`Merge`] does it a step at a time into a [`Spool`], and saves where
 //!   it stands between steps so a restart takes it up again.
@@ -63,14 +64,14 @@
 
 extern crate alloc;
 
-// Layers, each using only those before it: `field`; then `bytes`, `error` and `key`; then `front`
-// and `source`; then `layout` and `postings`; then `write::build`; then `read`; then `search`; then
-// `write` and `write::merge`.
+// Layers, each using only those before it: `field`; then `bytes`, `error` and `blocks::key`; then
+// `blocks::front` and `source`; then `postings` (with `postings::positions`); then `layout`; then
+// `write::build`; then `read`; then `search` (with `search::phrase`); then `write` and
+// `write::merge`.
 mod blocks;
 mod bytes;
 mod error;
 mod field;
-mod key;
 mod layout;
 mod postings;
 mod read;
@@ -78,12 +79,14 @@ mod search;
 mod source;
 mod write;
 
+pub use blocks::Key;
 pub use error::{BuildError, CorruptSegment, MergeError, SpoolError};
-pub use field::{Analyzer, DuplicateField, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
-pub use key::Key;
-pub use postings::{DeletedDocs, Deletions, ListReader};
+pub use field::{
+    Analyzer, DuplicateField, FieldId, FieldSpec, Frequencies, LengthNorms, Positions, Schema,
+};
+pub use postings::{DeletedDocs, Deletions, ListReader, PositionLists};
 pub use read::{FieldStats, Segment, TermPostings};
-pub use search::{Found, View, search};
+pub use search::{Found, Phrase, PhraseError, View, search, search_phrase};
 pub use source::{Source, Spool, Stream};
 pub use write::merge::{Merge, Progress, merge};
 

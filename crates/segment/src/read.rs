@@ -1,14 +1,18 @@
 //! Reading a segment image: its fields and statistics, a term's postings, and the documents'
 //! keys.
 
-use crate::blocks::KeyGroups;
+use crate::blocks::{Key, KeyGroups};
 use crate::blocks::{ListBase, TermGroups, TermLists};
 use crate::bytes::{Cursor, compare};
 use crate::error::CorruptSegment;
+use crate::field::Positions;
 use crate::field::{FieldId, FieldSpec, Schema};
-use crate::key::Key;
-use crate::layout::{FieldEntry, KEY_BLOCK, Layout, build_impacts, split_term_key, term_key};
+use crate::layout::{
+    FieldEntry, KEY_BLOCK, LIST_LEN_BYTES, Layout, build_impacts, split_positional, split_term_key,
+    term_key,
+};
 use crate::postings::ListReader;
+use crate::postings::PositionLists;
 use crate::source::{Source, Span, read_span};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
@@ -86,16 +90,33 @@ impl FieldStats {
     }
 }
 
-/// One term's postings in a segment, read from its source.
+/// One term's postings in a segment, read from its source; their positions are read when asked
+/// for.
 #[derive(Clone, Debug)]
 pub struct TermPostings<'s> {
     spec: FieldSpec,
     df: u32,
     list: Cow<'s, [u8]>,
     impacts: Cow<'s, [u8]>,
+    positions: Option<Stored<'s>>,
 }
 
-impl TermPostings<'_> {
+/// Bytes of a source not read yet.
+#[derive(Clone, Copy)]
+struct Stored<'s> {
+    source: &'s dyn Source,
+    span: Span,
+}
+
+impl core::fmt::Debug for Stored<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Stored")
+            .field("span", &self.span)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'s> TermPostings<'s> {
     /// Documents of the segment containing the term, deleted or not.
     #[must_use]
     pub const fn df(&self) -> u32 {
@@ -118,6 +139,20 @@ impl TermPostings<'_> {
     /// [`CorruptSegment::Postings`] when the list is damaged.
     pub fn postings(&self) -> Result<Vec<Posting>, CorruptSegment> {
         Ok(self.reader()?.collect()?)
+    }
+
+    /// The postings' positions, read from the source now; `None` when the field keeps none.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment`] when the list's header or the positions' block starts are damaged.
+    pub fn positions(&self) -> Result<Option<PositionLists<'s>>, CorruptSegment> {
+        let Some(stored) = self.positions else {
+            return Ok(None);
+        };
+        let count = concorde_index::PostingReader::len(&self.reader()?);
+        let bytes = read_span(stored.source, stored.span)?;
+        PositionLists::new(bytes, count).map(Some)
     }
 
     /// The list's impact table: stored for a list of more than one block, otherwise built from
@@ -301,17 +336,35 @@ impl<S: Source> Segment<S> {
             .collect()
     }
 
-    /// Reads the lists of a dictionary entry as postings of a field `spec`.
+    /// Reads the lists of a dictionary entry as postings of a field `spec`, all but the
+    /// positions.
     pub(crate) fn postings_of(
         &self,
         lists: TermLists,
         spec: FieldSpec,
     ) -> Result<TermPostings<'_>, CorruptSegment> {
+        let (list, positions) = match spec.positions() {
+            Positions::Omitted => (lists.list(), None),
+            Positions::Kept => {
+                let stored = lists.list();
+                let head = stored.sub(0, stored.len().min(LIST_LEN_BYTES))?;
+                let (list, positions) = split_positional(stored, &self.read(head)?)?;
+                let source: &dyn Source = &self.source;
+                (
+                    list,
+                    Some(Stored {
+                        source,
+                        span: positions,
+                    }),
+                )
+            }
+        };
         Ok(TermPostings {
             spec,
             df: lists.df(),
-            list: self.read(lists.list())?,
+            list: self.read(list)?,
             impacts: self.read(lists.impacts())?,
+            positions,
         })
     }
 

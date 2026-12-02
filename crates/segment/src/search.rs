@@ -8,9 +8,13 @@
 //! within a segment, so that is the driver's own tie-break, extended across segments. Keys are
 //! read only for the hits returned.
 
+mod phrase;
+
+pub use phrase::{Phrase, PhraseError, search_phrase};
+
+use crate::blocks::Key;
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, LengthNorms};
-use crate::key::Key;
 use crate::postings::{Deletions, LiveReader};
 use crate::read::{FieldStats, Segment, TermPostings};
 use crate::source::Source;
@@ -127,27 +131,8 @@ pub fn search<S: Source>(
         weights: Vec::new(),
         bm25: &bm25,
     };
-    let found_terms = views
-        .iter()
-        .map(|view| {
-            terms
-                .iter()
-                .map(|term| view.segment.term(field, term))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    query.weights = (0..terms.len())
-        .map(|at| {
-            let df = found_terms.iter().fold(0u64, |sum, segment| {
-                let df = segment
-                    .get(at)
-                    .and_then(Option::as_ref)
-                    .map_or(0, TermPostings::df);
-                sum.saturating_add(u64::from(df))
-            });
-            bm25.weight(df)
-        })
-        .collect();
+    let (found_terms, weights) = term_postings(views, field, terms, &bm25)?;
+    query.weights = weights;
     let mut ranked: Vec<Ranked> = Vec::new();
     // Largest segments first: they raise the floor soonest, so smaller ones prune more.
     let mut order: Vec<usize> = (0..views.len()).collect();
@@ -193,6 +178,43 @@ impl Ranked {
 }
 
 /// `ranked` and `hits`, both in [`Ranked::order`], merged in that order.
+/// Each view's postings of each of `terms` in `field` (`None` where its segment lacks the
+/// term), and each term's BM25 weight from its document frequency summed over the views.
+fn term_postings<'s, S: Source>(
+    views: &[View<'s, S>],
+    field: FieldId,
+    terms: &[&[u8]],
+    bm25: &Bm25,
+) -> Result<TermsAndWeights<'s>, CorruptSegment> {
+    let found = views
+        .iter()
+        .map(|view| {
+            terms
+                .iter()
+                .map(|term| view.segment.term(field, term))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let weights = (0..terms.len())
+        .map(|at| {
+            let df = found
+                .iter()
+                .fold(0u64, |sum, segment: &Vec<Option<TermPostings<'s>>>| {
+                    let df = segment
+                        .get(at)
+                        .and_then(Option::as_ref)
+                        .map_or(0, TermPostings::df);
+                    sum.saturating_add(u64::from(df))
+                });
+            bm25.weight(df)
+        })
+        .collect();
+    Ok((found, weights))
+}
+
+/// What [`term_postings`] finds: by view, by term, and each term's weight.
+type TermsAndWeights<'s> = (Vec<Vec<Option<TermPostings<'s>>>>, Vec<TermWeight>);
+
 fn merged(ranked: Vec<Ranked>, hits: impl ExactSizeIterator<Item = Ranked>) -> Vec<Ranked> {
     let mut out = Vec::with_capacity(ranked.len().saturating_add(hits.len()));
     let mut left = ranked.into_iter().peekable();

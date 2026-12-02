@@ -27,7 +27,10 @@
 //!   its first impact table (varints); a term's lists follow its predecessors' in the block.
 //! - **Postings.** Each term's list as `concorde-index` encodes it, with frequencies or without,
 //!   as its field says. A list longer than one block of 128 postings has its `concorde-rank`
-//!   impact table; a shorter one has none and builds it from the norms when read.
+//!   impact table; a shorter one has none and builds it from the norms when read. A field that
+//!   keeps positions stores the list's length (varint) before it and the list's positions
+//!   ([`crate::postings`]) after it, all three as the term's posting list in the dictionary; a
+//!   query that wants no positions reads the length and the list only.
 //! - **Documents.** Docids follow key order. Keys are packed [`KEY_BLOCK`] to a block, front-coded
 //!   in restart groups behind a table of group starts ([`crate::blocks`]); the key index holds per
 //!   block its first key (bytes) and offset (varint). So docid → key is one block read and one
@@ -37,8 +40,10 @@
 //!   `FieldNorm` of each, for ranking. Lengths stay exact so merges keep exact statistics.
 
 use crate::bytes::Cursor;
+use crate::bytes::put_len;
 use crate::error::CorruptSegment;
 use crate::field::{Analyzer, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
+use crate::postings::PositionsWriter;
 use crate::source::{Source, Span, read_span};
 use alloc::vec::Vec;
 use concorde_index::{LOGICAL_BLOCK_SIZE, Posting};
@@ -209,6 +214,33 @@ pub(crate) fn term_key(field: FieldId, term: &[u8]) -> Vec<u8> {
 pub(crate) fn split_term_key(key: &[u8]) -> Option<(FieldId, &[u8])> {
     let (field, term) = key.split_first_chunk::<TERM_FIELD_BYTES>()?;
     Some((FieldId::new(u16::from_be_bytes(*field)), term))
+}
+
+/// The most bytes the length before a positional term's list takes: a `u64` varint.
+pub(crate) const LIST_LEN_BYTES: usize = 10;
+
+/// A positional field's term as the postings section holds it: the posting list's length, the
+/// list, then its positions.
+pub(crate) fn put_positional(out: &mut Vec<u8>, list: &[u8], positions: &PositionsWriter) {
+    put_len(out, list.len());
+    out.extend_from_slice(list);
+    positions.write(out);
+}
+
+/// The posting list and the positions of a positional term stored as `span`, whose first bytes
+/// (at most [`LIST_LEN_BYTES`] of them) are `head`.
+///
+/// # Errors
+///
+/// [`CorruptSegment`] when the length is damaged or the list runs past the span.
+pub(crate) fn split_positional(span: Span, head: &[u8]) -> Result<(Span, Span), CorruptSegment> {
+    let mut cursor = Cursor::new(head);
+    let list_len = cursor.len()?;
+    let list_at = cursor.offset();
+    let list = span.sub(list_at, list_len)?;
+    let positions_at = list_at.saturating_add(list_len);
+    let positions = span.sub(positions_at, span.len().saturating_sub(positions_at))?;
+    Ok((list, positions))
 }
 
 /// The stored impact table of a list: none for a list of one block, which builds it when read.

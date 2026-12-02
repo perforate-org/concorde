@@ -1,4 +1,5 @@
-//! Reading one term's postings: the codec its field uses, with deleted documents hidden.
+//! One term's postings: the codec its field uses, with deleted documents hidden, and the
+//! positions of a field that keeps them ([`positions`]).
 
 use crate::field::Frequencies;
 use alloc::vec::Vec;
@@ -6,8 +7,11 @@ use concorde_index::{CorruptPostings, FreqVarintReader, Posting, PostingReader, 
 use core::ops::RangeInclusive;
 
 mod live;
+mod positions;
 
 pub(crate) use live::LiveReader;
+pub use positions::PositionLists;
+pub(crate) use positions::PositionsWriter;
 
 /// Documents of one segment that are deleted: their postings stay in the image until a merge
 /// drops them, and readers skip them.
