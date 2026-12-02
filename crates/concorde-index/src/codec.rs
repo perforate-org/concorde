@@ -491,6 +491,43 @@ mod tests {
         }
     }
 
+    /// Decodes `bytes` with the fast path wherever six payload bytes remain, and checks it takes
+    /// each such posting itself, as the checked read would decode it, rather than leaving it to
+    /// the checked read.
+    fn fast_path_takes_every_whole_posting<L: Fixed + Clone>(bytes: &[u8]) {
+        let mut cursor = Cursor::<L>::open(bytes).unwrap();
+        while cursor.pos < cursor.count && cursor.offset.saturating_add(6) <= cursor.payload_end {
+            let mut checked = cursor.clone();
+            let expected = checked.decode_checked().ok();
+            assert_eq!(cursor.decode_fast(), expected, "posting {}", cursor.pos);
+            assert_eq!((cursor.offset, cursor.prev), (checked.offset, checked.prev));
+            cursor.pos = cursor.pos.saturating_add(1);
+        }
+    }
+
+    /// A well-formed list never needs the checked read while six bytes remain: not for the first
+    /// posting at docid 0, nor for gaps of any width, up to a fifth byte of `0x0F`.
+    #[test]
+    fn the_fast_path_decodes_every_posting_held_whole() {
+        let docids = [
+            0,
+            0xF000_0000, // a five-byte gap whose last byte is 0x0F
+            0xF000_0001,
+            0xF000_0081, // two bytes
+            0xF000_4081, // three
+            0xF020_4081, // four
+            0xF020_4082,
+            0xF020_4083,
+            0xF020_4084,
+            0xF020_4085,
+            0xF020_4086,
+            0xF020_4087,
+        ];
+        let tfs: Vec<u32> = (1..=12).collect();
+        fast_path_takes_every_whole_posting::<WithTf>(&encode_freq_varint(&docids, &tfs).unwrap());
+        fast_path_takes_every_whole_posting::<DocidsOnly>(&encode_varint(&docids).unwrap());
+    }
+
     proptest! {
         #[test]
         fn the_varint_fast_path_agrees_with_the_checked_read(window in any::<[u8; 6]>()) {
