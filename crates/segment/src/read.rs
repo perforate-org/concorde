@@ -1,14 +1,14 @@
 //! Reading a segment image: its fields and statistics, a term's postings, and the documents'
 //! keys.
 
+use crate::blocks::KeyGroups;
+use crate::blocks::{ListBase, TermGroups, TermLists};
 use crate::bytes::Cursor;
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, FieldSpec, Schema};
-use crate::key_block::KeyGroups;
 use crate::layout::{FieldEntry, KEY_BLOCK, Layout, build_impacts, split_term_key, term_key};
 use crate::postings::ListReader;
 use crate::source::{Source, Span, read_span};
-use crate::term_block::{ListBase, TermGroups, TermLists};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -417,9 +417,13 @@ impl<S: Source> Segment<S> {
                 .partition_point(|block| block.first.as_slice() <= key)
                 .checked_sub(1)
         };
+        let blocks: Vec<Option<usize>> = keys.iter().map(block_of).collect();
         let mut docids = Vec::with_capacity(keys.len());
-        for chunk in keys.chunk_by(|a, b| block_of(a) == block_of(b)) {
-            docids.extend(self.docids_in(chunk.first().and_then(block_of), chunk)?);
+        let mut rest = keys;
+        for run in blocks.chunk_by(|a, b| a == b) {
+            let (chunk, after) = rest.split_at_checked(run.len()).unwrap_or((rest, &[]));
+            rest = after;
+            docids.extend(self.docids_in(run.first().copied().flatten(), chunk)?);
         }
         Ok(docids)
     }

@@ -21,6 +21,11 @@ pub(super) fn write_leb128(out: &mut Vec<u8>, mut value: u64) {
 /// five bytes or its fifth byte exceeds `top`, cases [`read_leb128`] reports.
 #[inline(always)]
 pub(super) fn leb128_in(window: &[u8; 6], top: u8) -> Option<(u64, usize)> {
+    // Most gaps of a dense list fit one byte.
+    let [first, ..] = *window;
+    if first & 0x80 == 0 {
+        return Some((u64::from(first), 1));
+    }
     let mut value = 0u64;
     for (shift, (len, &byte)) in [0u32, 7, 14, 21, 28].into_iter().zip((1..).zip(window)) {
         // The fifth byte carries the top bits and ends the varint.

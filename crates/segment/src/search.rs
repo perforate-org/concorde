@@ -155,19 +155,20 @@ pub fn search<S: Source>(
             at,
         )
     });
+    let mut floor = 0;
     for at in order {
         let (Some(view), Some(postings)) = (views.get(at), found_terms.get(at)) else {
             continue;
         };
-        trim(&mut ranked, k);
-        let hits = query.rank(view, postings, k, floor(&ranked, k))?;
+        let hits = query.rank(view, postings, k, floor)?;
         ranked.extend(hits.into_iter().map(|hit| Ranked {
             score: hit.score(),
             view: at,
             docid: hit.docid(),
         }));
+        floor = trim(&mut ranked, k);
     }
-    trim(&mut ranked, k);
+    ranked.sort_unstable_by_key(|hit| (Reverse(hit.score), hit.view, hit.docid));
     with_keys(views, &ranked, k)
 }
 
@@ -179,19 +180,16 @@ struct Ranked {
     docid: u32,
 }
 
-/// Orders `ranked` best first, then by view and docid, and drops the hits below its `k`-th score.
-fn trim(ranked: &mut Vec<Ranked>, k: usize) {
-    ranked.sort_unstable_by_key(|hit| (Reverse(hit.score), hit.view, hit.docid));
-    let kth = floor(ranked, k);
+/// Drops the hits of `ranked` below its `k`-th best score and returns that score, or 0 while it
+/// holds fewer: the score a later segment's hits must reach. Leaves `ranked` in no order.
+fn trim(ranked: &mut Vec<Ranked>, k: usize) -> u32 {
+    let Some(at) = k.checked_sub(1).filter(|&at| at < ranked.len()) else {
+        return 0;
+    };
+    let (_, kth, _) = ranked.select_nth_unstable_by_key(at, |hit| Reverse(hit.score));
+    let kth = kth.score;
     ranked.retain(|hit| hit.score >= kth);
-}
-
-/// The `k`-th best score of `ranked` (ordered by [`trim`]), or 0 while it holds fewer: the score a
-/// later segment's hits must reach.
-fn floor(ranked: &[Ranked], k: usize) -> u32 {
-    k.checked_sub(1)
-        .and_then(|at| ranked.get(at))
-        .map_or(0, |hit| hit.score)
+    kth
 }
 
 /// The best `k` of `ranked` (best first, then by view and docid, each scoring at least the

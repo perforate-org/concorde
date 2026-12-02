@@ -14,9 +14,8 @@
 //! Integers are little-endian; "varint" is LEB128 and "bytes" a varint length then the bytes.
 //!
 //! - **Term dictionary.** Terms sort by their term key (field number big-endian, then the term's
-//!   bytes) and are packed into blocks of about [`TERM_BLOCK_BYTES`], front-coded in groups of
-//!   [`GROUP`](crate::groups::GROUP) behind a table of group starts
-//!   ([`crate::term_block`]); each entry holds its document frequency and the lengths of its
+//!   bytes) and are packed into blocks of about [`TERM_BLOCK_BYTES`], front-coded in restart groups
+//!   behind a table of group starts ([`crate::blocks`]); each entry holds its document frequency and the lengths of its
 //!   posting list and impact table. The term index holds per block its first key (bytes) and the
 //!   offsets of the block, of its first posting list and of its first impact table (varints); a
 //!   term's lists follow its predecessors' in the block.
@@ -24,19 +23,18 @@
 //!   as its field says. A list longer than one block of 128 postings has its `concorde-rank`
 //!   impact table; a shorter one has none and builds it from the norms when read.
 //! - **Documents.** Docids follow key order. Keys are packed [`KEY_BLOCK`] to a block, front-coded
-//!   in groups of [`GROUP`](crate::groups::GROUP) behind a table of group starts
-//!   ([`crate::key_block`]); the key index holds per block its first key (bytes) and offset
+//!   in restart groups behind a table of group starts ([`crate::blocks`]); the key index holds per block its first key (bytes) and offset
 //!   (varint). So docid → key is one block read and one group decoded, and key → docid a binary
 //!   search over the index, then over the block's groups, then one group.
 //! - **Lengths.** Per field, each document's analyzed length; norms are the one-byte
 //!   `FieldNorm` of each, for ranking. Lengths stay exact so merges keep exact statistics.
 
+use crate::blocks::TermBlockWriter;
+use crate::blocks::put_key_block;
 use crate::bytes::{Cursor, put_bytes, put_len, put_varint};
 use crate::error::{BuildError, CorruptSegment};
 use crate::field::{Analyzer, FieldId, FieldSpec, Frequencies, LengthNorms, Schema};
-use crate::key_block::put_key_block;
 use crate::source::{Source, Span, read_span};
-use crate::term_block::TermBlockWriter;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use concorde_index::{LOGICAL_BLOCK_SIZE, Posting, encode_freq_varint, encode_varint};

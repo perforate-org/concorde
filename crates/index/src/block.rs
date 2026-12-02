@@ -9,6 +9,9 @@
 /// Postings per block.
 pub const LOGICAL_BLOCK_SIZE: u32 = 1 << BLOCK_SHIFT;
 
+/// [`LOGICAL_BLOCK_SIZE`] as a buffer length.
+pub(crate) const BLOCK_POSTINGS: usize = 1 << BLOCK_SHIFT;
+
 /// `log2(LOGICAL_BLOCK_SIZE)`: blocks are found by shifting, never by dividing.
 const BLOCK_SHIFT: u32 = 7;
 

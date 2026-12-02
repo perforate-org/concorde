@@ -1,4 +1,4 @@
-//! One block of the term dictionary, front-coded in restart groups ([`crate::groups`]) whose
+//! One block of the term dictionary, front-coded in restart groups ([`super::groups`]) whose
 //! records also say where the group's first lists start.
 //!
 //! ```text
@@ -12,10 +12,10 @@
 //! List offsets count from the block's first lists, which the term index locates; a term's lists
 //! follow its predecessors' in the block.
 
+use super::front::put_front_coded;
+use super::groups::{Groups, OFFSET_BYTES, put_offset, starts_group};
 use crate::bytes::{Cursor, put_len};
 use crate::error::{BuildError, CorruptSegment};
-use crate::front::put_front_coded;
-use crate::groups::{Groups, OFFSET_BYTES, put_offset, starts_group};
 use crate::source::Span;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -259,7 +259,7 @@ impl<'a> TermGroups<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::groups::GROUP;
+    use crate::blocks::groups::GROUP;
 
     /// A block of `count` terms, term `n` with document frequency `n`, lists `n` and `2n` long,
     /// and a base over sections long enough for them.

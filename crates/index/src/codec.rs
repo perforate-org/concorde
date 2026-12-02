@@ -25,7 +25,7 @@
 mod layout;
 mod skip;
 
-use crate::block::block_start;
+use crate::block::{LOGICAL_BLOCK_SIZE, block_start};
 use crate::error::{AppendError, CorruptPostings, EncodeError};
 use crate::posting::{Posting, PostingReader};
 use alloc::vec::Vec;
@@ -250,6 +250,35 @@ impl<'a, L: Fixed> Cursor<'a, L> {
         Ok(Some(posting))
     }
 
+    /// Consumes the frontier and the rest of its block into `out`, as far as it holds them.
+    #[inline(always)]
+    fn next_block(&mut self, out: &mut [Posting]) -> Result<usize, CorruptPostings> {
+        let end = (self.pos | (LOGICAL_BLOCK_SIZE - 1))
+            .saturating_add(1)
+            .min(self.count);
+        let mut slots = out.iter_mut();
+        // The frontier, decoded already, goes first.
+        let mut written = if let Some(posting) = self.frontier
+            && let Some(slot) = slots.next()
+        {
+            *slot = posting;
+            self.frontier = None;
+            self.pos = self.pos.saturating_add(1);
+            1usize
+        } else {
+            0
+        };
+        for slot in slots {
+            if self.pos >= end {
+                break;
+            }
+            *slot = self.decode()?;
+            self.pos = self.pos.saturating_add(1);
+            written = written.saturating_add(1);
+        }
+        Ok(written)
+    }
+
     /// Decodes the posting at the cursor, which the caller has checked exists.
     #[inline(always)]
     fn decode(&mut self) -> Result<Posting, CorruptPostings> {
@@ -388,6 +417,11 @@ macro_rules! posting_reader {
             #[inline(always)]
             fn next_step(&mut self) -> Result<Option<Posting>, CorruptPostings> {
                 self.0.next_step()
+            }
+
+            #[inline(always)]
+            fn next_block(&mut self, out: &mut [Posting]) -> Result<usize, CorruptPostings> {
+                self.0.next_block(out)
             }
 
             #[inline(always)]

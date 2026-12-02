@@ -4,9 +4,9 @@
 //! (`u32`); the block's own format may add fields after it. A lookup binary-searches the groups'
 //! first keys and decodes one group instead of the block from its start.
 
+use super::front::FrontCoded;
 use crate::bytes::Cursor;
 use crate::error::{BuildError, CorruptSegment};
-use crate::front::FrontCoded;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -105,6 +105,20 @@ impl<'a> Groups<'a> {
             }
         }
         Ok(low)
+    }
+
+    /// Whether `key` sorts before the first key of the group after `group` (always, for the
+    /// last group): a key at or after `group`'s first lies in `group`.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment`] when that first key cannot be read.
+    pub(crate) fn before_next(&self, group: usize, key: &[u8]) -> Result<bool, CorruptSegment> {
+        let next = group.saturating_add(1);
+        if next >= self.count.div_ceil(GROUP) {
+            return Ok(true);
+        }
+        Ok(key < self.first_of(next)?)
     }
 
     /// A reader at the start of `group` with its decoder, and the rest of its record (empty for

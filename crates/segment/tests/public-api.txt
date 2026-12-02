@@ -53,6 +53,7 @@ impl concorde_index::posting::PostingReader for concorde_segment::ListReader<'_>
 pub fn concorde_segment::ListReader<'_>::advance(&mut self, u32) -> core::result::Result<core::option::Option<u32>, concorde_index::error::CorruptPostings>
 pub fn concorde_segment::ListReader<'_>::block_end(&self, u32) -> core::option::Option<u32>
 pub fn concorde_segment::ListReader<'_>::len(&self) -> u32
+pub fn concorde_segment::ListReader<'_>::next_block(&mut self, &mut [concorde_index::posting::Posting]) -> core::result::Result<usize, concorde_index::error::CorruptPostings>
 pub fn concorde_segment::ListReader<'_>::next_step(&mut self) -> core::result::Result<core::option::Option<concorde_index::posting::Posting>, concorde_index::error::CorruptPostings>
 pub fn concorde_segment::ListReader<'_>::peek(&mut self) -> core::result::Result<core::option::Option<u32>, concorde_index::error::CorruptPostings>
 pub fn concorde_segment::ListReader<'_>::pos(&self) -> u32

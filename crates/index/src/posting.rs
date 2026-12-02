@@ -100,6 +100,33 @@ pub trait PostingReader {
     /// [`CorruptPostings`] when the frontier cannot be decoded.
     fn next_step(&mut self) -> Result<Option<Posting>, CorruptPostings>;
 
+    /// Consumes the frontier and the postings after it in the frontier's block
+    /// ([`posting_block`](crate::posting_block())), at most `out.len()`, and writes them to
+    /// `out`; returns how many. A reader that hides postings returns only those it lets through,
+    /// possibly none while postings remain, so the caller checks [`Self::peek`] for the end.
+    ///
+    /// The top-k driver scores a block at a time through this: a reader that decodes a block in
+    /// one loop overrides it.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptPostings`] when a posting cannot be decoded.
+    fn next_block(&mut self, out: &mut [Posting]) -> Result<usize, CorruptPostings> {
+        let block = crate::block::posting_block(self.pos());
+        let mut written = 0usize;
+        for slot in out.iter_mut() {
+            if crate::block::posting_block(self.pos()) != block {
+                break;
+            }
+            let Some(posting) = self.next_step()? else {
+                break;
+            };
+            *slot = posting;
+            written = written.saturating_add(1);
+        }
+        Ok(written)
+    }
+
     /// Moves the frontier to the first posting whose docid is at least `target`, consuming every
     /// posting before it, and returns that docid; `None` when no remaining posting qualifies. A
     /// target at or below the frontier leaves it where it is.

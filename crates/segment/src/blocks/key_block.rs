@@ -1,4 +1,4 @@
-//! One block of document keys, front-coded in restart groups ([`crate::groups`]) whose records
+//! One block of document keys, front-coded in restart groups ([`super::groups`]) whose records
 //! hold only the entry offset.
 //!
 //! ```text
@@ -6,10 +6,10 @@
 //! entry   bytes shared with the previous key of the group (varint) | the rest (bytes)
 //! ```
 
+use super::front::{FrontCoded, put_front_coded};
+use super::groups::{Groups, OFFSET_BYTES, locate, put_offset, starts_group};
 use crate::bytes::Cursor;
 use crate::error::{BuildError, CorruptSegment};
-use crate::front::{FrontCoded, put_front_coded};
-use crate::groups::{Groups, OFFSET_BYTES, locate, put_offset, starts_group};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -129,7 +129,17 @@ impl<'a> KeyGroups<'a> {
         let mut walk: Option<Walk<'a>> = None;
         for (at, key) in keys {
             let key = key.as_ref();
-            let group = self.groups.search(key)?;
+            // Ascending keys mostly stay in the group walked, past its key: one comparison instead
+            // of a search.
+            let group = match &walk {
+                Some(open)
+                    if open.keys.current().is_some_and(|current| current <= key)
+                        && self.groups.before_next(open.group, key)? =>
+                {
+                    open.group
+                }
+                _ => self.groups.search(key)?,
+            };
             // A walk in the group that has not passed `key` goes on from where it is.
             let walk = self.walk_in(&mut walk, group, |walk| {
                 walk.keys.current().is_none_or(|current| current <= key)
@@ -219,7 +229,7 @@ impl Walk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::groups::GROUP;
+    use crate::blocks::groups::GROUP;
 
     fn keys(count: usize) -> Vec<Vec<u8>> {
         (0..count)
