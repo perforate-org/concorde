@@ -374,13 +374,15 @@ impl<'a, L: Fixed> Cursor<'a, L> {
 /// every other case, errors included.
 #[inline(always)]
 fn decode_in<L: Fixed>(window: &[u8; 6], prev: u32, pos: u32) -> Option<(Posting, usize)> {
-    let (value, mut used) = leb128_in(window, L::LAYOUT.varint_top())?;
-    let (gap, tf) = match L::LAYOUT.split(value)? {
-        Ok(folded) => folded,
-        Err(gap) => {
-            let tf = *window.get(used)?;
-            used = used.checked_add(1)?;
-            (gap, tf)
+    let [first, second, ..] = *window;
+    // Most gaps of a dense list fit one byte: decoded in 32 bits, without the general varint.
+    let (gap, tf, used) = if first & 0x80 == 0 {
+        L::LAYOUT.split_byte(first, second)
+    } else {
+        let (value, used) = leb128_in(window, L::LAYOUT.varint_top())?;
+        match L::LAYOUT.split(value)? {
+            Ok((gap, tf)) => (gap, tf, used),
+            Err(gap) => (gap, *window.get(used)?, used.checked_add(1)?),
         }
     };
     let docid = match pos {

@@ -41,7 +41,7 @@ exclude_re = [
     # postings: the check only copies them in one move.
     "replace LiveReader<'d, R>::run_covers -> bool with false",
     # A one-byte varint taken by the general loop decodes the same: the first check is a shortcut.
-    'replace & with \| in leb128_in',
+    'replace & with \| in decode_in',
     # A word's base docid has its low six bits clear, so adding the bit with `^` is `|`.
     'replace \| with \^ in DeletedDocs::next',
     # A one-byte varint taken by the general loop decodes the same: the check is a shortcut.
