@@ -10,7 +10,7 @@
 //! holding them all, the positions are read for that document alone, and the phrase is
 //! anchored on the unit with the fewest positions there.
 
-use super::{Ranked, View, collection, merged, params_for, trim, with_keys};
+use super::{Ranked, View, collection, merged, params_for, term_postings, trim, with_keys};
 use crate::error::CorruptSegment;
 use crate::field::{FieldId, Positions};
 use crate::postings::LiveReader;
@@ -135,28 +135,8 @@ pub fn search_phrase<S: Source>(
         return Ok(Vec::new());
     }
     let bm25 = Bm25::new(params_for(spec, params), collection(views, field));
-    let found_terms = views
-        .iter()
-        .map(|view| {
-            phrase
-                .terms
-                .iter()
-                .map(|term| view.segment.term(field, term))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let weights: Vec<TermWeight> = (0..phrase.terms.len())
-        .map(|at| {
-            let df = found_terms.iter().fold(0u64, |sum, segment| {
-                let df = segment
-                    .get(at)
-                    .and_then(Option::as_ref)
-                    .map_or(0, TermPostings::df);
-                sum.saturating_add(u64::from(df))
-            });
-            bm25.weight(df)
-        })
-        .collect();
+    let terms: Vec<&[u8]> = phrase.terms.iter().map(Vec::as_slice).collect();
+    let (found_terms, weights) = term_postings(views, field, &terms, &bm25)?;
     let mut ranked: Vec<Ranked> = Vec::new();
     for (at, (view, postings)) in views.iter().zip(&found_terms).enumerate() {
         let Some(postings) = postings
