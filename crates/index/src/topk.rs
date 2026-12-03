@@ -332,9 +332,8 @@ fn probe<R: PostingReader, S: Scorer>(
         if score.saturating_add(rest) < required {
             return Ok(None);
         }
-        if list.frontier().is_some_and(|frontier| frontier < docid) {
-            list.skip_to(docid)?;
-        }
+        // A reader already at or past `docid` stays where it is.
+        list.skip_to(docid)?;
         if list.frontier() == Some(docid) {
             score = score.saturating_add(list.take()?);
         }
