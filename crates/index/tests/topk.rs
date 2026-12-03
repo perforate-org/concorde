@@ -225,6 +225,21 @@ fn tight_bounds_skip_blocks_that_cannot_qualify() {
 }
 
 #[test]
+fn a_weak_frequent_term_is_only_probed() {
+    // A stop word in every document and a rare term worth far more. With block bounds that prune
+    // nothing, the weak list still drops out of the candidates once the heap is full: its whole
+    // bound cannot beat the heap, so only the rare term's documents are scored.
+    let parts = TfParts::new([0; 256]);
+    let terms = [
+        term((0..50_000).collect(), 1, 1),
+        term((1..=20).map(|d| d * 2_000).collect(), 1, 100),
+    ];
+    let (hits, consumed) = drive(&terms, &parts, 5, Bounds::Loose);
+    assert_eq!(hits, oracle(&terms, &parts, 5));
+    assert!(consumed < 100, "{consumed} postings scored");
+}
+
+#[test]
 fn edge_cases() {
     let parts = identity();
     let terms = [term(vec![1, 2], 1, 1)];

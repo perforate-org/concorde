@@ -21,6 +21,7 @@ impl concorde_rank::Bm25Term<'_>
 pub const fn concorde_rank::Bm25Term<'_>::weight(&self) -> u32
 impl concorde_index::score::Scorer for concorde_rank::Bm25Term<'_>
 pub fn concorde_rank::Bm25Term<'_>::block_bound(&mut self, usize) -> u32
+pub fn concorde_rank::Bm25Term<'_>::list_bound(&self) -> u32
 pub fn concorde_rank::Bm25Term<'_>::score(&self, concorde_index::posting::Posting) -> u32
 pub struct concorde_rank::CollectionStats
 impl concorde_rank::CollectionStats
