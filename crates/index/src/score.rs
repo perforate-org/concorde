@@ -26,6 +26,11 @@ pub trait Scorer {
 
     /// An upper bound on [`Self::score`] over the postings in block `block` of the list.
     fn block_bound(&mut self, block: usize) -> u32;
+
+    /// An upper bound on [`Self::score`] over every posting of the list. The driver leaves a
+    /// term out of the candidates once the bounds of it and of every weaker term together
+    /// cannot beat its current top k (`MaxScore`), so a bound that is too low loses hits.
+    fn list_bound(&self) -> u32;
 }
 
 /// The contribution of a posting by its term frequency, built by the scoring layer. Lists that
@@ -87,6 +92,11 @@ impl Scorer for TfScorer<'_> {
     fn block_bound(&mut self, block: usize) -> u32 {
         self.block_bounds.get(block).copied().unwrap_or(u32::MAX)
     }
+
+    fn list_bound(&self) -> u32 {
+        let part = self.parts.0.iter().copied().max().unwrap_or(0);
+        self.weight.saturating_add(part)
+    }
 }
 
 #[cfg(test)]
@@ -104,5 +114,6 @@ mod tests {
         );
         assert_eq!(scorer.block_bound(0), 7);
         assert_eq!(scorer.block_bound(1), u32::MAX);
+        assert_eq!(scorer.list_bound(), 10 + 255);
     }
 }

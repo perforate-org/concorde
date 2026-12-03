@@ -1,22 +1,27 @@
-//! Disjunctive document-at-a-time top-k with block-max skipping.
+//! Disjunctive document-at-a-time top-k with `MaxScore` and block-max skipping.
 //!
-//! The pruning structure follows RISE (MIT, github.com/AngeloSav/rise-rs @ 3b178df): lists kept
-//! sorted by frontier docid, whole-total block-max skipping, and a bounded heap whose top is the
-//! worst kept hit. This module computes no scores: each [`QueryList`] brings a [`Scorer`] from
-//! the layer above, which weighs its postings and bounds each docid block, and contributions are
-//! summed as given (saturating at `u32::MAX`).
+//! The heap structure follows RISE (MIT, github.com/AngeloSav/rise-rs @ 3b178df): a bounded heap
+//! whose top is the worst kept hit. This module computes no scores: each [`QueryList`] brings a
+//! [`Scorer`] from the layer above, which weighs its postings and bounds them per list and per
+//! docid block, and contributions are summed as given (saturating at `u32::MAX`).
 //!
-//! Bounds are per list block (128 postings, [`posting_block`]), so each list's frontier block
-//! ends at its own docid ([`PostingReader::block_end`]). One round either evaluates the smallest
-//! frontier docid (every list sitting on it contributes, consuming its posting in one
-//! [`PostingReader::next_step`]) or, when the heap is full and the sum of every live list's
-//! frontier-block bound cannot beat its worst hit, moves every list past the earliest frontier
-//! block end: no document up to it can qualify, since each list contributes at most its frontier
-//! block's bound to such a document. When every frontier block runs to the end of its list, no
-//! remaining document can qualify. Once one list is left (from the start, for a one-term query),
-//! there is nothing to order or sum: each of its blocks is skipped whole or decoded in one go
-//! ([`PostingReader::next_block`]) and scored without a round per posting. The loop allocates
-//! nothing.
+//! The lists are ordered by their whole-list bounds ([`Scorer::list_bound`]), weakest first.
+//! Once the heap is full, the longest run of weakest lists whose bounds sum below what a
+//! candidate must score is *non-essential* (`MaxScore`, Turtle and Flood 1995): a document they
+//! alone hold cannot qualify, so only the other lists, the *essential* ones, propose candidates,
+//! and the non-essential ones are only probed ([`PostingReader::advance`]) for a candidate,
+//! strongest first, until the candidate cannot qualify whatever they add. A query with a frequent,
+//! weak term (a stop word) then walks the strong terms' postings and leaves the long list alone.
+//!
+//! Bounds are also per list block (128 postings, [`posting_block`]), so each list's frontier
+//! block ends at its own docid ([`PostingReader::block_end`]). Before a candidate is scored, the
+//! essential lists' frontier-block bounds plus the non-essential lists' whole bounds are summed:
+//! when they cannot beat the heap, every essential list moves past the earliest frontier block
+//! end, since no document up to it can qualify. When every essential frontier block runs to the
+//! end of its list, no remaining document can qualify. When one list is left and nothing is
+//! non-essential (from the start, for a one-term query), there is nothing to order or sum: each of
+//! its blocks is skipped whole or decoded in one go ([`PostingReader::next_block`]) and scored
+//! without a round per posting. The loop allocates nothing.
 
 // Every round runs these helpers once per list and posting; left to the inliner, the driver keeps
 // some as calls and passes their `Result`s through memory.
@@ -81,6 +86,11 @@ impl<R: PostingReader, S: Scorer> QueryList<R, S> {
     #[inline(always)]
     const fn frontier(&self) -> Option<u32> {
         self.frontier
+    }
+
+    /// The scorer's bound on every posting of the list.
+    fn list_bound(&self) -> u32 {
+        self.scorer.list_bound()
     }
 
     /// Postings in the whole list.
@@ -242,42 +252,144 @@ pub fn topk_disjunctive_at_least<R: PostingReader, S: Scorer>(
     for list in lists.iter_mut() {
         list.refresh()?;
     }
-    sort_by_frontier(lists);
-    while step(lists, &mut heap, k, floor)?.is_continue() {}
+    lists.sort_by_key(QueryList::list_bound);
+    // `below[n]`: the bounds of the `n` weakest lists, summed.
+    let below: Vec<u32> = core::iter::once(0)
+        .chain(lists.iter().scan(0u32, |sum, list| {
+            *sum = sum.saturating_add(list.list_bound());
+            Some(*sum)
+        }))
+        .collect();
+    while step(lists, &below, &mut heap, k, floor)?.is_continue() {}
     let mut hits: Vec<Hit> = heap.into_iter().map(|Reverse(hit)| hit).collect();
     hits.sort_unstable_by_key(|&hit| Reverse(hit));
     Ok(hits)
 }
 
-/// One round over `lists` (sorted by frontier); breaks once no remaining document can enter the
-/// heap.
+/// One round over `lists` (ordered by bound, `below` their running sums): splits off the weak
+/// lists and scores one candidate ([`candidate`]); breaks once no remaining document can enter
+/// the heap.
 #[inline(always)]
 fn step<R: PostingReader, S: Scorer>(
     lists: &mut [QueryList<R, S>],
+    below: &[u32],
     heap: &mut BinaryHeap<Reverse<Hit>>,
     k: usize,
     floor: u32,
 ) -> Result<ControlFlow<()>, CorruptPostings> {
-    let live = lists.partition_point(|list| list.frontier().is_none());
-    let Some(active) = lists.get_mut(live..).filter(|active| !active.is_empty()) else {
+    let Threshold::Required(required) = threshold(heap, k, floor) else {
         return Ok(ControlFlow::Break(()));
     };
-    if let [last] = active {
-        drain(last, heap, k, floor)?;
+    // The weakest lists whose bounds sum below `required`: no document they alone hold qualifies.
+    let weak = below
+        .partition_point(|&sum| sum < required)
+        .saturating_sub(1);
+    let Some((probed, essential)) = lists.split_at_mut_checked(weak) else {
+        return Ok(ControlFlow::Break(()));
+    };
+    if probed.is_empty()
+        && let [only] = essential
+    {
+        drain(only, heap, k, floor)?;
         return Ok(ControlFlow::Break(()));
     }
-    match prune(active, threshold(heap, k, floor))? {
-        Round::Done => return Ok(ControlFlow::Break(())),
-        Round::Skipped => {}
-        Round::Evaluate => {
-            let Some(hit) = evaluate(active)? else {
-                return Ok(ControlFlow::Break(()));
-            };
-            offer(heap, k, floor, hit);
+    let next = candidate(probed, essential, below, required)?;
+    if let ControlFlow::Continue(Some(hit)) = next {
+        offer(heap, k, floor, hit);
+    }
+    Ok(next.map_continue(|_| ()))
+}
+
+/// The next candidate the `essential` lists propose, with what the `probed` ones add to it (`None`
+/// when it cannot reach `required`), or no candidate after skipping blocks that cannot hold one;
+/// breaks once no remaining document can reach `required`.
+#[inline(always)]
+fn candidate<R: PostingReader, S: Scorer>(
+    probed: &mut [QueryList<R, S>],
+    essential: &mut [QueryList<R, S>],
+    below: &[u32],
+    required: u32,
+) -> Result<ControlFlow<(), Option<Hit>>, CorruptPostings> {
+    let Some(docid) = essential.iter().filter_map(QueryList::frontier).min() else {
+        return Ok(ControlFlow::Break(()));
+    };
+    let probed_bound = below.get(probed.len()).copied().unwrap_or(u32::MAX);
+    if !can_reach(essential, probed_bound, required) {
+        return skip_blocks(essential).map(|flow| flow.map_continue(|()| None));
+    }
+    let mut score = 0u32;
+    for list in essential.iter_mut() {
+        if list.frontier() == Some(docid) {
+            score = score.saturating_add(list.take()?);
         }
     }
-    sort_by_frontier(lists);
+    let score = probe(probed, below, docid, score, required)?;
+    Ok(ControlFlow::Continue(
+        score.map(|score| Hit { score, docid }),
+    ))
+}
+
+/// Moves every list of `essential` past the earliest frontier block end; breaks when every
+/// frontier block runs to the end of its list, which leaves nothing that can qualify.
+#[inline(always)]
+fn skip_blocks<R: PostingReader, S: Scorer>(
+    essential: &mut [QueryList<R, S>],
+) -> Result<ControlFlow<()>, CorruptPostings> {
+    let Some(jump) = essential.iter().filter_map(QueryList::next_block).min() else {
+        return Ok(ControlFlow::Break(()));
+    };
+    for list in essential.iter_mut() {
+        list.skip_to(jump)?;
+    }
     Ok(ControlFlow::Continue(()))
+}
+
+/// Adds to `score`, the candidate `docid`'s essential contributions, what the non-essential
+/// `probed` lists hold for it, strongest first; `None` once it cannot reach `required` whatever
+/// the rest add.
+#[inline(always)]
+fn probe<R: PostingReader, S: Scorer>(
+    probed: &mut [QueryList<R, S>],
+    below: &[u32],
+    docid: u32,
+    mut score: u32,
+    required: u32,
+) -> Result<Option<u32>, CorruptPostings> {
+    for (index, list) in probed.iter_mut().enumerate().rev() {
+        let rest = below
+            .get(index.saturating_add(1))
+            .copied()
+            .unwrap_or(u32::MAX);
+        if score.saturating_add(rest) < required {
+            return Ok(None);
+        }
+        // A reader already at or past `docid` stays where it is.
+        list.skip_to(docid)?;
+        if list.frontier() == Some(docid) {
+            score = score.saturating_add(list.take()?);
+        }
+    }
+    Ok(Some(score))
+}
+
+/// Whether the frontier-block bounds of `essential`, plus `probed` for the other lists, can sum
+/// to `required`.
+#[inline(always)]
+fn can_reach<R: PostingReader, S: Scorer>(
+    essential: &[QueryList<R, S>],
+    probed: u32,
+    required: u32,
+) -> bool {
+    let mut total = probed;
+    for list in essential {
+        if total >= required {
+            return true;
+        }
+        if list.frontier().is_some() {
+            total = total.saturating_add(list.frontier_bound());
+        }
+    }
+    total >= required
 }
 
 /// Finishes the query on the one list left: no frontiers to order or sum, so each block is either
@@ -364,75 +476,6 @@ fn threshold(heap: &BinaryHeap<Reverse<Hit>>, k: usize, floor: u32) -> Threshold
     }
 }
 
-/// What one round of the driver does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Round {
-    /// Score the smallest frontier docid.
-    Evaluate,
-    /// Every list moved past blocks that cannot qualify; re-sort and go again.
-    Skipped,
-    /// No remaining document can enter the heap.
-    Done,
-}
-
-/// Skips every list of `active` past the earliest frontier block end when no document up to it
-/// can meet `threshold`.
-#[inline(always)]
-fn prune<R: PostingReader, S: Scorer>(
-    active: &mut [QueryList<R, S>],
-    threshold: Threshold,
-) -> Result<Round, CorruptPostings> {
-    let required = match threshold {
-        Threshold::Unbeatable => return Ok(Round::Done),
-        Threshold::Required(required) => required,
-    };
-    if can_reach(active, required) {
-        return Ok(Round::Evaluate);
-    }
-    // Every frontier block running to the end of its list leaves nothing that can qualify.
-    let Some(jump) = active.iter().filter_map(QueryList::next_block).min() else {
-        return Ok(Round::Done);
-    };
-    for list in active.iter_mut() {
-        list.skip_to(jump)?;
-    }
-    Ok(Round::Skipped)
-}
-
-/// Whether the frontier-block bounds of `active` can sum to `required`.
-#[inline(always)]
-fn can_reach<R: PostingReader, S: Scorer>(active: &[QueryList<R, S>], required: u32) -> bool {
-    let mut total = 0u32;
-    for list in active {
-        if list.frontier().is_some() {
-            total = total.saturating_add(list.frontier_bound());
-        }
-        if total >= required {
-            return true;
-        }
-    }
-    false
-}
-
-/// Scores the smallest frontier docid of `active` (sorted, all live), consuming the postings of
-/// every list sitting on it.
-#[inline(always)]
-fn evaluate<R: PostingReader, S: Scorer>(
-    active: &mut [QueryList<R, S>],
-) -> Result<Option<Hit>, CorruptPostings> {
-    let Some(docid) = active.first().and_then(QueryList::frontier) else {
-        return Ok(None);
-    };
-    let mut score = 0u32;
-    for list in active.iter_mut() {
-        if list.frontier() != Some(docid) {
-            break;
-        }
-        score = score.saturating_add(list.take()?);
-    }
-    Ok(Some(Hit { score, docid }))
-}
-
 /// Keeps `hit` when the heap has room or it beats the worst kept hit.
 #[inline(always)]
 fn admit(heap: &mut BinaryHeap<Reverse<Hit>>, k: usize, hit: Hit) {
@@ -443,28 +486,4 @@ fn admit(heap: &mut BinaryHeap<Reverse<Hit>>, k: usize, hit: Hit) {
     {
         *worst = Reverse(hit);
     }
-}
-
-/// Restores ascending frontier order (exhausted lists first) with one stable insertion pass:
-/// after every round the lists are nearly sorted, so the pass is close to linear.
-#[inline(always)]
-fn sort_by_frontier<R: PostingReader, S: Scorer>(lists: &mut [QueryList<R, S>]) {
-    for i in 1..lists.len() {
-        let mut j = i;
-        while let Some(before) = j.checked_sub(1)
-            && sort_key(lists, before) > sort_key(lists, j)
-        {
-            lists.swap(before, j);
-            j = before;
-        }
-    }
-}
-
-/// The frontier of list `index` as a sort key: exhausted is 0, docid `d` is `d + 1`.
-#[inline(always)]
-fn sort_key<R: PostingReader, S: Scorer>(lists: &[QueryList<R, S>], index: usize) -> u64 {
-    lists
-        .get(index)
-        .and_then(QueryList::frontier)
-        .map_or(0, |docid| u64::from(docid).saturating_add(1))
 }

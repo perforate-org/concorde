@@ -355,6 +355,12 @@ impl Scorer for Bm25Term<'_> {
             self.part(impact.max_tf(), impact.min_norm())
         })
     }
+
+    /// The weight: a part is `weight · tf / (tf + factor)`, never more.
+    #[inline]
+    fn list_bound(&self) -> u32 {
+        self.weight
+    }
 }
 
 #[cfg(test)]
