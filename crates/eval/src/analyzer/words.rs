@@ -615,6 +615,8 @@ mod tests {
             ["anno", "altra", "è"]
         );
         assert_eq!(analyze("fr", WordOptions::plain(), "l'homme"), ["l'homme"]);
+        let french = WordAnalyzer::new(Language::new("fr"), options);
+        assert_eq!(french.unelided("l'"), "l'");
         // English has no elided articles; its possessive still goes.
         assert_eq!(
             analyze("en", options, "l'homme o'neill's"),
