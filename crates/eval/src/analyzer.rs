@@ -1,8 +1,10 @@
 //! Text to indexable units.
 
+mod korean;
 mod morph;
 mod words;
 
+pub use korean::{KoreanDictionary, SyllableBigrams};
 pub use morph::{CjkBigrams, MorphAnalyzer};
 pub use words::{
     Diacritics, Forms, Hangul, Language, Stemming, StopWords, WordAnalyzer, WordOptions,

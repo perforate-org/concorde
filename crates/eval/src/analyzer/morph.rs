@@ -23,7 +23,7 @@ pub enum CjkBigrams {
 
 /// The prefix that keeps bigram units apart from morpheme units: a control character no
 /// analyzed unit contains, since the dictionary drops it as a symbol.
-const BIGRAM_FIELD: char = '\u{1F}';
+pub(super) const BIGRAM_FIELD: char = '\u{1F}';
 
 /// Japanese morphological analysis the way Gleaph's dictionary analyzer runs it.
 ///
@@ -52,20 +52,8 @@ impl MorphAnalyzer {
         emission: Emission,
         bigrams: CjkBigrams,
     ) -> Result<Self, EvalError> {
-        let images = IMAGES
-            .into_iter()
-            .map(|name| {
-                let path = dir.join(name);
-                std::fs::read(&path)
-                    .map(|bytes| (name, bytes))
-                    .map_err(|source| EvalError::Io { path, source })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let image: Arc<dyn ByteImage> = Arc::new(HeapImage::from_vec(
-            container::build(&images).map_err(dictionary)?,
-        ));
         let profile = DictionaryProfile::japanese_ipadic().with_emission(emission);
-        let analyzer = morph_dict::Analyzer::open(&image, profile).map_err(dictionary)?;
+        let analyzer = open_dictionary(dir, profile)?;
         Ok(Self { analyzer, bigrams })
     }
 }
@@ -100,7 +88,33 @@ impl Analyzer for MorphAnalyzer {
     }
 }
 
-fn dictionary(error: impl core::fmt::Display) -> EvalError {
+/// Opens the compiled MeCab-format dictionary in `dir` (the four images `IMAGES` names) under
+/// `profile`.
+///
+/// # Errors
+///
+/// [`EvalError::Io`] when an image cannot be read, [`EvalError::Engine`] when the images do not
+/// form a dictionary.
+pub(super) fn open_dictionary(
+    dir: &Path,
+    profile: DictionaryProfile,
+) -> Result<morph_dict::Analyzer, EvalError> {
+    let images = IMAGES
+        .into_iter()
+        .map(|name| {
+            let path = dir.join(name);
+            std::fs::read(&path)
+                .map(|bytes| (name, bytes))
+                .map_err(|source| EvalError::Io { path, source })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let image: Arc<dyn ByteImage> = Arc::new(HeapImage::from_vec(
+        container::build(&images).map_err(dictionary)?,
+    ));
+    morph_dict::Analyzer::open(&image, profile).map_err(dictionary)
+}
+
+pub(super) fn dictionary(error: impl core::fmt::Display) -> EvalError {
     EvalError::Engine(format!("dictionary: {error}"))
 }
 
