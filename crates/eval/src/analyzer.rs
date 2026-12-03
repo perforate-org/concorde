@@ -1,8 +1,12 @@
 //! Text to indexable units.
 
 mod morph;
+mod words;
 
 pub use morph::{CjkBigrams, MorphAnalyzer};
+pub use words::{
+    Diacritics, Forms, Hangul, Language, Stemming, StopWords, WordAnalyzer, WordOptions,
+};
 
 use crate::error::EvalError;
 

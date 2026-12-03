@@ -16,7 +16,12 @@ queries, English and Japanese.
     miracl-ja   ja        Wikipedia passages (short) questions             MIRACL dev, subset
     mldr-ja     ja        Wikipedia articles (long)  generated questions   MLDR test, subset
 
-    mldr-en (opt-in: ~1 GB corpus download) en long articles, MLDR test, subset
+Opt-in, for languages other than Japanese and English (MIRACL dev questions over short
+Wikipedia passages, MLDR test questions over long Wikipedia articles; both subset):
+
+    mldr-LANG     LANG in ar de en es fr hi it ko pt ru th zh (mldr-en: ~1 GB download)
+    miracl-LANG   LANG in ar bn de en es fa fi fr hi id ko ru sw te th yo zh (reads the
+                  whole corpus to find the judged passages: large for de, en, es, fr, ru)
 
 A subset keeps every document judged for the kept queries plus a seeded uniform sample of the
 rest, up to --max-docs. Judged documents make up a larger share of a subset than of the full
@@ -29,6 +34,8 @@ Standard library only. Downloads are cached in OUT_DIR/.cache and skipped when p
 from __future__ import annotations
 
 import argparse
+import itertools
+import urllib.error
 import zipfile
 from pathlib import Path
 from typing import Iterator
@@ -37,7 +44,6 @@ from beir_layout import Subset, download, jsonl
 
 BEIR_URL = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{name}.zip"
 HF_URL = "https://huggingface.co/datasets/{repo}/resolve/main/{path}"
-MIRACL_SHARDS = 14
 
 # name -> whether it is subset by default (corpora too large to index whole in a quick run)
 BEIR = {
@@ -48,8 +54,10 @@ BEIR = {
     "scidocs": False,
     "quora": True,
 }
+MLDR = ["ar", "de", "en", "es", "fr", "hi", "it", "ja", "ko", "pt", "ru", "th", "zh"]
+MIRACL = ["ar", "bn", "de", "en", "es", "fa", "fi", "fr", "hi", "id", "ja", "ko", "ru", "sw", "te", "th", "yo", "zh"]
 DEFAULT = [*BEIR, "miracl-ja", "mldr-ja"]
-OPT_IN = ["mldr-en"]
+OPT_IN = [f"mldr-{lang}" for lang in MLDR if lang != "ja"] + [f"miracl-{lang}" for lang in MIRACL if lang != "ja"]
 
 
 def fetch_beir(name: str, out: Path, cache: Path, args: argparse.Namespace) -> None:
@@ -81,8 +89,20 @@ def tsv_rows(path: Path) -> Iterator[list[str]]:
                 yield line.rstrip("\n").split("\t")
 
 
-def fetch_miracl_ja(out: Path, cache: Path, args: argparse.Namespace) -> None:
-    base = "miracl-v1.0-ja"
+def miracl_shards(lang: str, cache: Path) -> Iterator[Path]:
+    """The cached shards docs-0, docs-1, ... of a MIRACL corpus; the first missing one ends it."""
+    for shard in itertools.count():
+        url = HF_URL.format(repo="miracl/miracl-corpus", path=f"miracl-corpus-v1.0-{lang}/docs-{shard}.jsonl.gz")
+        try:
+            yield download(url, cache)
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and shard > 0:
+                return
+            raise
+
+
+def fetch_miracl(lang: str, out: Path, cache: Path, args: argparse.Namespace) -> None:
+    base = f"miracl-v1.0-{lang}"
     topics = download(HF_URL.format(repo="miracl/miracl", path=f"{base}/topics/topics.{base}-dev.tsv"), cache)
     qrels_path = download(HF_URL.format(repo="miracl/miracl", path=f"{base}/qrels/qrels.{base}-dev.tsv"), cache)
     queries = {row[0]: row[1] for row in tsv_rows(topics)}
@@ -91,8 +111,7 @@ def fetch_miracl_ja(out: Path, cache: Path, args: argparse.Namespace) -> None:
         qrels.setdefault(q, {})[d] = int(g)
 
     def corpus() -> Iterator[dict]:
-        for shard in range(MIRACL_SHARDS):
-            path = download(HF_URL.format(repo="miracl/miracl-corpus", path=f"miracl-corpus-v1.0-ja/docs-{shard}.jsonl.gz"), cache)
+        for path in miracl_shards(lang, cache):
             for doc in jsonl(path):
                 yield {"_id": doc["docid"], "title": doc.get("title", ""), "text": doc["text"]}
 
@@ -138,10 +157,10 @@ def main() -> None:
         out = args.out / name
         if name in BEIR:
             fetch_beir(name, out, cache, args)
-        elif name == "miracl-ja":
-            fetch_miracl_ja(out, cache, args)
-        elif name in ("mldr-ja", "mldr-en"):
-            fetch_mldr(name.split("-")[1], out, cache, args)
+        elif name.startswith("miracl-") and name.removeprefix("miracl-") in MIRACL:
+            fetch_miracl(name.removeprefix("miracl-"), out, cache, args)
+        elif name.startswith("mldr-") and name.removeprefix("mldr-") in MLDR:
+            fetch_mldr(name.removeprefix("mldr-"), out, cache, args)
         else:
             parser.error(f"unknown dataset {name}")
 

@@ -61,7 +61,10 @@ mod retriever;
 mod run;
 mod scoring;
 
-pub use analyzer::{Analyzer, CjkBigrams, MorphAnalyzer, SimpleAnalyzer};
+pub use analyzer::{
+    Analyzer, CjkBigrams, Diacritics, Forms, Hangul, Language, MorphAnalyzer, SimpleAnalyzer,
+    Stemming, StopWords, WordAnalyzer, WordOptions,
+};
 pub use dataset::{Dataset, Document, JudgedQuery};
 pub use error::EvalError;
 pub use index::ConcordeIndex;

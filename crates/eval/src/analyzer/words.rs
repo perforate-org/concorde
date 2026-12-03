@@ -1,0 +1,468 @@
+//! Word analysis for every script: UAX #29 words with the knobs Lucene's language analyzers
+//! turn (stemming, stop words, diacritic folding), and bigrams for scripts written without
+//! spaces.
+
+use super::{Analyzer, Class, cjk_units, class};
+use crate::error::EvalError;
+use std::collections::HashSet;
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// The language whose stemmer and stop words a [`WordAnalyzer`] uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Language {
+    code: String,
+}
+
+impl Language {
+    /// The language named by its ISO 639-1 code (`en`, `de`, ...).
+    #[must_use]
+    pub fn new(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+        }
+    }
+
+    /// The ISO 639-1 code.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// The language's Snowball stemmer, if Snowball has one.
+    fn snowball(&self) -> Option<rust_stemmers::Algorithm> {
+        use rust_stemmers::Algorithm;
+        Some(match self.code.as_str() {
+            "ar" => Algorithm::Arabic,
+            "da" => Algorithm::Danish,
+            "nl" => Algorithm::Dutch,
+            "en" => Algorithm::English,
+            "fi" => Algorithm::Finnish,
+            "fr" => Algorithm::French,
+            "de" => Algorithm::German,
+            "el" => Algorithm::Greek,
+            "hu" => Algorithm::Hungarian,
+            "it" => Algorithm::Italian,
+            "no" => Algorithm::Norwegian,
+            "pt" => Algorithm::Portuguese,
+            "ro" => Algorithm::Romanian,
+            "ru" => Algorithm::Russian,
+            "es" => Algorithm::Spanish,
+            "sv" => Algorithm::Swedish,
+            "ta" => Algorithm::Tamil,
+            "tr" => Algorithm::Turkish,
+            _ => return None,
+        })
+    }
+
+    /// The language's Stopwords ISO list (empty when there is none).
+    fn stop_words(&self) -> &'static [&'static str] {
+        stop_words::lookup(&self.code).unwrap_or_default()
+    }
+}
+
+/// Whether a [`WordAnalyzer`] stems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Stemming {
+    /// Words as they are.
+    None,
+    /// The language's Snowball stemmer (Porter2 for English); none when Snowball has no
+    /// stemmer for it.
+    Snowball,
+}
+
+/// Which forms of a stemmed word a [`WordAnalyzer`] emits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Forms {
+    /// The stem only.
+    Stem,
+    /// The surface, and the stem when it differs, as the same kind of term (Gleaph's `koine`
+    /// shape): a word whose stem is itself counts once, an inflected one twice.
+    SurfaceAndStem,
+    /// The stem, and the surface behind a prefix as a term of its own, as if in a second field
+    /// whose scores add.
+    StemAndSurfaceField,
+}
+
+/// Whether diacritics are folded away (`café` → `cafe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Diacritics {
+    /// Kept.
+    Keep,
+    /// Dropped: canonical decomposition without its combining marks.
+    Fold,
+}
+
+/// Whether the language's stop words are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopWords {
+    /// Kept.
+    Keep,
+    /// Dropped (the Stopwords ISO list: large, about 1,300 English words).
+    Drop,
+}
+
+/// How Hangul words are cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Hangul {
+    /// Whole words (eojeol), particles and endings attached.
+    Words,
+    /// Syllable bigrams, as Lucene's `CJKAnalyzer` cuts them.
+    Bigrams,
+}
+
+/// A [`WordAnalyzer`]'s configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WordOptions {
+    stemming: Stemming,
+    forms: Forms,
+    diacritics: Diacritics,
+    stop_words: StopWords,
+    hangul: Hangul,
+}
+
+impl WordOptions {
+    /// Words as they are: no stemming, folding or stop words, whole Hangul words.
+    #[must_use]
+    pub const fn plain() -> Self {
+        Self {
+            stemming: Stemming::None,
+            forms: Forms::Stem,
+            diacritics: Diacritics::Keep,
+            stop_words: StopWords::Keep,
+            hangul: Hangul::Words,
+        }
+    }
+
+    /// With `stemming`.
+    #[must_use]
+    pub const fn with_stemming(self, stemming: Stemming) -> Self {
+        Self { stemming, ..self }
+    }
+
+    /// With `forms` (they matter only with stemming).
+    #[must_use]
+    pub const fn with_forms(self, forms: Forms) -> Self {
+        Self { forms, ..self }
+    }
+
+    /// With `diacritics`.
+    #[must_use]
+    pub const fn with_diacritics(self, diacritics: Diacritics) -> Self {
+        Self { diacritics, ..self }
+    }
+
+    /// With `stop_words`.
+    #[must_use]
+    pub const fn with_stop_words(self, stop_words: StopWords) -> Self {
+        Self { stop_words, ..self }
+    }
+
+    /// With `hangul`.
+    #[must_use]
+    pub const fn with_hangul(self, hangul: Hangul) -> Self {
+        Self { hangul, ..self }
+    }
+
+    /// The modifiers of the analyzer's name, `+snowball+surface` say.
+    fn suffix(self) -> String {
+        let stemming = match self.stemming {
+            Stemming::None => [""; 2],
+            Stemming::Snowball => [
+                "+snowball",
+                match self.forms {
+                    Forms::Stem => "",
+                    Forms::SurfaceAndStem => "+dual",
+                    Forms::StemAndSurfaceField => "+surface",
+                },
+            ],
+        };
+        let fold = match self.diacritics {
+            Diacritics::Keep => "",
+            Diacritics::Fold => "+fold",
+        };
+        let stop = match self.stop_words {
+            StopWords::Keep => "",
+            StopWords::Drop => "+stop",
+        };
+        let hangul = match self.hangul {
+            Hangul::Words => "",
+            Hangul::Bigrams => "+hangul",
+        };
+        [fold, stemming[0], stemming[1], stop, hangul].concat()
+    }
+}
+
+/// The prefix of a surface term under [`Forms::StemAndSurfaceField`]: a control character no
+/// word contains, apart from the CJK bigram prefix of [`super::MorphAnalyzer`].
+const SURFACE_FIELD: char = '\u{1E}';
+
+/// UAX #29 words over Gleaph's shared pre-pass (NFKC, lowercase).
+///
+/// Words stay whole in every script, numbers too. CJK runs become bigrams like
+/// [`super::SimpleAnalyzer`]'s, and Thai, Lao, Khmer and Myanmar runs grapheme bigrams.
+pub struct WordAnalyzer {
+    language: Language,
+    options: WordOptions,
+    stemmer: Option<rust_stemmers::Stemmer>,
+    stops: HashSet<&'static str>,
+}
+
+impl core::fmt::Debug for WordAnalyzer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WordAnalyzer")
+            .field("language", &self.language)
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WordAnalyzer {
+    /// The analyzer for `language`.
+    #[must_use]
+    pub fn new(language: Language, options: WordOptions) -> Self {
+        let stemmer = match options.stemming {
+            Stemming::None => None,
+            Stemming::Snowball => language.snowball().map(rust_stemmers::Stemmer::create),
+        };
+        let stops = match options.stop_words {
+            StopWords::Keep => HashSet::new(),
+            StopWords::Drop => language.stop_words().iter().copied().collect(),
+        };
+        Self {
+            language,
+            options,
+            stemmer,
+            stops,
+        }
+    }
+
+    /// The units of one word that is neither CJK nor unspaced.
+    fn push_word(&self, word: &str, out: &mut Vec<String>) {
+        // A possessive `'s` goes, as in Lucene's English analyzer.
+        let word = word
+            .strip_suffix("'s")
+            .or_else(|| word.strip_suffix("’s"))
+            .unwrap_or(word);
+        if self.stops.contains(word) {
+            return;
+        }
+        if self.options.hangul == Hangul::Bigrams && word.chars().any(is_hangul) {
+            out.extend(grapheme_bigrams(word));
+            return;
+        }
+        let Some(stemmer) = &self.stemmer else {
+            out.push(word.to_owned());
+            return;
+        };
+        let stem = stemmer.stem(word).into_owned();
+        match self.options.forms {
+            Forms::Stem => out.push(stem),
+            Forms::SurfaceAndStem => {
+                let inflected = stem != word;
+                out.push(word.to_owned());
+                out.extend(inflected.then_some(stem));
+            }
+            Forms::StemAndSurfaceField => {
+                out.push(format!("{SURFACE_FIELD}{word}"));
+                out.push(stem);
+            }
+        }
+    }
+}
+
+impl Analyzer for WordAnalyzer {
+    fn name(&self) -> String {
+        format!("words{}", self.options.suffix())
+    }
+
+    fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError> {
+        let normalized = morph_dict::normalize::prepass(text);
+        let normalized = match self.options.diacritics {
+            Diacritics::Keep => normalized,
+            Diacritics::Fold => normalized
+                .nfd()
+                .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
+                .nfc()
+                .collect(),
+        };
+        let mut out = Vec::new();
+        for (cut, chunk) in chunks(&normalized) {
+            match cut {
+                Cut::Cjk => out.extend(cjk_units(chunk)),
+                Cut::Unspaced => out.extend(grapheme_bigrams(chunk)),
+                Cut::Spaced => chunk
+                    .unicode_words()
+                    .for_each(|word| self.push_word(word, &mut out)),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// How a stretch of text is cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Kana and CJK ideographs: [`cjk_units`].
+    Cjk,
+    /// Thai, Lao, Khmer or Myanmar letters and marks, which UAX #29 leaves to a dictionary
+    /// and would yield a word per character: grapheme bigrams.
+    Unspaced,
+    /// Everything else: UAX #29 words.
+    Spaced,
+}
+
+impl Cut {
+    fn of(c: char) -> Self {
+        if matches!(class(c), Class::Cjk) {
+            Self::Cjk
+        } else if is_unspaced(c) {
+            Self::Unspaced
+        } else {
+            Self::Spaced
+        }
+    }
+}
+
+/// `text` cut into maximal stretches of one [`Cut`].
+fn chunks(text: &str) -> Vec<(Cut, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut current: Option<Cut> = None;
+    for (at, c) in text.char_indices() {
+        let next = Cut::of(c);
+        if let Some(cut) = current.filter(|was| *was != next) {
+            out.push((cut, text.get(start..at).unwrap_or_default()));
+            start = at;
+        }
+        current = Some(next);
+    }
+    out.extend(current.map(|cut| (cut, text.get(start..).unwrap_or_default())));
+    out
+}
+
+/// Thai, Lao, Myanmar and Khmer: scripts written without spaces between words.
+const fn is_unspaced(c: char) -> bool {
+    matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}')
+}
+
+/// Hangul syllables and jamo.
+const fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}')
+}
+
+/// Overlapping bigrams of the grapheme clusters of each whitespace-separated run; a lone
+/// cluster stays a unigram.
+fn grapheme_bigrams(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for run in text.split_whitespace() {
+        let clusters: Vec<&str> = run.graphemes(true).collect();
+        match clusters.as_slice() {
+            [only] => out.push((*only).to_owned()),
+            many => out.extend(many.windows(2).map(<[&str]>::concat)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn analyze(code: &str, options: WordOptions, text: &str) -> Vec<String> {
+        WordAnalyzer::new(Language::new(code), options)
+            .analyze(text)
+            .unwrap()
+    }
+
+    #[test]
+    fn words_stay_whole_in_every_script() {
+        assert_eq!(
+            analyze(
+                "en",
+                WordOptions::plain(),
+                "Running in 2019, Москва's café हिन्दी 東京都"
+            ),
+            [
+                "running",
+                "in",
+                "2019",
+                "москва",
+                "café",
+                "हिन्दी",
+                "東京",
+                "京都"
+            ]
+        );
+    }
+
+    #[test]
+    fn snowball_forms() {
+        let stemmed = WordOptions::plain().with_stemming(Stemming::Snowball);
+        assert_eq!(analyze("en", stemmed, "running studies"), ["run", "studi"]);
+        assert_eq!(
+            analyze(
+                "en",
+                stemmed.with_forms(Forms::SurfaceAndStem),
+                "running run"
+            ),
+            ["running", "run", "run"]
+        );
+        assert_eq!(
+            analyze(
+                "en",
+                stemmed.with_forms(Forms::StemAndSurfaceField),
+                "running"
+            ),
+            ["\u{1E}running", "run"]
+        );
+        // No Snowball stemmer for Korean: words stay as they are.
+        assert_eq!(analyze("ko", stemmed, "running"), ["running"]);
+    }
+
+    #[test]
+    fn folding_and_stop_words() {
+        let options = WordOptions::plain()
+            .with_diacritics(Diacritics::Fold)
+            .with_stop_words(StopWords::Drop);
+        assert_eq!(analyze("fr", options, "le café"), ["cafe"]);
+    }
+
+    #[test]
+    fn thai_and_hangul_bigrams() {
+        let options = WordOptions::plain().with_hangul(Hangul::Bigrams);
+        assert_eq!(
+            analyze("th", options, "ภาษา ok 한국어"),
+            ["ภา", "าษ", "ษา", "ok", "한국", "국어"]
+        );
+        assert_eq!(
+            analyze("ko", WordOptions::plain(), "한국어를"),
+            ["한국어를"]
+        );
+    }
+
+    #[test]
+    fn names_list_the_modifiers() {
+        let options = WordOptions::plain()
+            .with_diacritics(Diacritics::Fold)
+            .with_stemming(Stemming::Snowball)
+            .with_forms(Forms::StemAndSurfaceField)
+            .with_stop_words(StopWords::Drop)
+            .with_hangul(Hangul::Bigrams);
+        assert_eq!(
+            WordAnalyzer::new(Language::new("en"), options).name(),
+            "words+fold+snowball+surface+stop+hangul"
+        );
+        assert_eq!(
+            WordAnalyzer::new(Language::new("en"), WordOptions::plain()).name(),
+            "words"
+        );
+    }
+}

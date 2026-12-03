@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! concorde-eval [--split test] [--scoring tf-sum,bm25,rank-bm25] [--k1 1.2] [--b 0.75]
-//!               [--analyzer simple,ipadic-lemma,...] [--ipadic DIR]
+//!               [--analyzer simple,words+snowball,ipadic-lemma,...] [--ipadic DIR]
+//!               [--language CODE]
 //!               [--passes 1] [--json report.json] DATASET_DIR...
 //! ```
 //!
@@ -13,7 +14,14 @@
 //! - `ipadic-lemma`, `ipadic-surface`, `ipadic-lemma+surface`: Gleaph's dictionary analysis over
 //!   the compiled mecab-ipadic in `--ipadic DIR` (`MORPH_DICT_IPADIC` when the flag is absent),
 //!   emitting lemmas, surfaces or both; a `+bigram` suffix adds the CJK bigrams as their own
-//!   terms.
+//!   terms;
+//! - `words` and its modifiers: UAX #29 words in every script, numbers whole, CJK bigrams and
+//!   grapheme bigrams for Thai, Lao, Khmer and Myanmar. `+snowball` stems with the dataset
+//!   language's Snowball stemmer, emitting the stem only, `+dual` the surface and the stem as
+//!   the same kind of term, `+surface` the surface as a term of its own; `+fold` drops
+//!   diacritics, `+stop` the Stopwords ISO list, `+hangul` cuts Hangul into syllable bigrams.
+//!   The language is the suffix of the dataset directory's name (`mldr-de`, `miracl-sw`),
+//!   English otherwise; `--language` overrides it.
 //!
 //! Scorings:
 //!
@@ -23,13 +31,14 @@
 //!   document.
 
 use concorde_eval::{
-    Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Emission, EvalError, MorphAnalyzer,
-    RankIndex, Report, Retriever, RunConfig, SimpleAnalyzer, TfSum, evaluate,
+    Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Emission, EvalError, Forms,
+    Hangul, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig, SimpleAnalyzer,
+    Stemming, StopWords, TfSum, WordAnalyzer, WordOptions, evaluate,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--passes N] [--json PATH] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+snowball[+dual|+surface]][+stop][+hangul],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--language CODE] [--passes N] [--json PATH] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +52,7 @@ enum ScoringChoice {
 #[derive(Debug, Clone, Copy)]
 enum AnalyzerChoice {
     Simple,
+    Words(WordOptions),
     Ipadic(Emission, CjkBigrams),
 }
 
@@ -52,6 +62,7 @@ struct Args {
     scorings: Vec<ScoringChoice>,
     analyzers: Vec<AnalyzerChoice>,
     ipadic: Option<PathBuf>,
+    language: Option<String>,
     k1: f64,
     b: f64,
     passes: u32,
@@ -70,6 +81,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         ],
         analyzers: vec![AnalyzerChoice::Simple],
         ipadic: std::env::var_os("MORPH_DICT_IPADIC").map(PathBuf::from),
+        language: None,
         k1: defaults.k1(),
         b: defaults.b(),
         passes: 1,
@@ -83,6 +95,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--scoring" => args.scorings = scorings(&value()?)?,
             "--analyzer" => args.analyzers = analyzers(&value()?)?,
             "--ipadic" => args.ipadic = Some(PathBuf::from(value()?)),
+            "--language" => args.language = Some(value()?),
             "--k1" => args.k1 = number(&value()?)?,
             "--b" => args.b = number(&value()?)?,
             "--passes" => args.passes = number(&value()?)?,
@@ -118,7 +131,10 @@ fn analyzers(list: &str) -> Result<Vec<AnalyzerChoice>, String> {
             if name == "simple" {
                 return Ok(AnalyzerChoice::Simple);
             }
-            let unknown = || format!("unknown analyzer {name:?} (simple, ipadic-lemma, ipadic-surface, ipadic-lemma+surface, each ipadic one with an optional +bigram)");
+            if let Some(rest) = name.strip_prefix("words") {
+                return words(rest).map(AnalyzerChoice::Words);
+            }
+            let unknown = || format!("unknown analyzer {name:?} (simple, words[+modifiers], ipadic-lemma, ipadic-surface, ipadic-lemma+surface, each ipadic one with an optional +bigram)");
             let rest = name.strip_prefix("ipadic-").ok_or_else(unknown)?;
             let (rest, bigrams) = rest
                 .strip_suffix("+bigram")
@@ -134,14 +150,47 @@ fn analyzers(list: &str) -> Result<Vec<AnalyzerChoice>, String> {
         .collect()
 }
 
+/// `words` modifiers: `+fold`, `+snowball` with `+dual` or `+surface`, `+stop` and `+hangul`.
+fn words(rest: &str) -> Result<WordOptions, String> {
+    let mut options = WordOptions::plain();
+    for modifier in rest.split('+').filter(|m| !m.is_empty()) {
+        options = match modifier {
+            "fold" => options.with_diacritics(Diacritics::Fold),
+            "snowball" => options.with_stemming(Stemming::Snowball),
+            "dual" => options.with_forms(Forms::SurfaceAndStem),
+            "surface" => options.with_forms(Forms::StemAndSurfaceField),
+            "stop" => options.with_stop_words(StopWords::Drop),
+            "hangul" => options.with_hangul(Hangul::Bigrams),
+            other => return Err(format!("unknown words modifier {other:?}")),
+        };
+    }
+    Ok(options)
+}
+
+/// The language of a dataset directory: the suffix of `mldr-de`, `miracl-sw`; English for the
+/// BEIR sets.
+fn language_of(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('-'))
+        .map_or_else(|| "en".to_owned(), |(_, code)| code.to_owned())
+}
+
 fn number<T: core::str::FromStr>(text: &str) -> Result<T, String> {
     text.parse()
         .map_err(|_| format!("{text:?} is not a number"))
 }
 
-fn open(choice: AnalyzerChoice, ipadic: Option<&Path>) -> Result<Box<dyn Analyzer>, EvalError> {
+fn open(
+    choice: AnalyzerChoice,
+    ipadic: Option<&Path>,
+    language: &str,
+) -> Result<Box<dyn Analyzer>, EvalError> {
     Ok(match choice {
         AnalyzerChoice::Simple => Box::new(SimpleAnalyzer::new()),
+        AnalyzerChoice::Words(options) => {
+            Box::new(WordAnalyzer::new(Language::new(language), options))
+        }
         AnalyzerChoice::Ipadic(emission, bigrams) => {
             let dir = ipadic.ok_or_else(|| {
                 EvalError::Engine(
@@ -167,13 +216,14 @@ fn engine<'a>(
 
 fn run(args: &Args) -> Result<Report, EvalError> {
     let config = RunConfig::with_passes(args.passes);
-    let analyzers = args
-        .analyzers
-        .iter()
-        .map(|choice| open(*choice, args.ipadic.as_deref()))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut report = Report::new();
     for dir in &args.datasets {
+        let language = args.language.clone().unwrap_or_else(|| language_of(dir));
+        let analyzers = args
+            .analyzers
+            .iter()
+            .map(|choice| open(*choice, args.ipadic.as_deref(), &language))
+            .collect::<Result<Vec<_>, _>>()?;
         let dataset = Dataset::load_beir(dir, &args.split)?;
         for analyzer in &analyzers {
             for scoring in &args.scorings {
@@ -239,7 +289,26 @@ mod tests {
     #[test]
     fn ipadic_analyzers_need_a_dictionary() {
         let choice = AnalyzerChoice::Ipadic(Emission::Lemma, CjkBigrams::With);
-        assert!(matches!(open(choice, None), Err(EvalError::Engine(_))));
-        assert_eq!(open(AnalyzerChoice::Simple, None).unwrap().name(), "simple");
+        assert!(matches!(
+            open(choice, None, "ja"),
+            Err(EvalError::Engine(_))
+        ));
+        assert_eq!(
+            open(AnalyzerChoice::Simple, None, "ja").unwrap().name(),
+            "simple"
+        );
+    }
+
+    #[test]
+    fn word_analyzers_parse_and_take_the_dataset_language() {
+        let parsed = analyzers("words,words+snowball+surface+hangul").unwrap();
+        let names: Vec<String> = parsed
+            .iter()
+            .map(|choice| open(*choice, None, "de").unwrap().name())
+            .collect();
+        assert_eq!(names, ["words", "words+snowball+surface+hangul"]);
+        assert!(analyzers("words+porter").is_err());
+        assert_eq!(language_of(Path::new("data/mldr-de")), "de");
+        assert_eq!(language_of(Path::new("data/scifact")), "en");
     }
 }

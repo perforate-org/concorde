@@ -37,14 +37,16 @@ and subsetting.
 | quora | en | questions (very short) | questions | BEIR, subset |
 | miracl-ja | ja | Wikipedia passages (short) | questions | MIRACL dev, subset |
 | mldr-ja | ja | Wikipedia articles (long) | questions | MLDR test, subset |
-| mldr-en (opt-in) | en | Wikipedia articles (long) | questions | MLDR test, subset |
+| mldr-LANG (opt-in) | ar de en es fr hi it ko pt ru th zh | Wikipedia articles (long) | questions | MLDR test, subset |
+| miracl-LANG (opt-in) | ar bn de en es fa fi fr hi id ko ru sw te th yo zh | Wikipedia passages (short) | questions | MIRACL dev, subset |
 
 A subset keeps every document judged for the kept queries and a seeded uniform sample of the
 rest (`--max-docs`, default 100,000; MLDR a fifth of that; `--max-queries`, default 1,000).
 Judged documents are over-represented in a subset, so absolute scores read higher than
 published ones: compare runs with each other, not with leaderboards. MIRACL-ja reads its whole
 corpus (14 shards, about 1 GB) to find the judged passages; mldr-en downloads about 1 GB and is
-opt-in (`just fetch-datasets --only mldr-en`).
+opt-in (`just fetch-datasets --only mldr-en`), like the other languages' sets
+(`--only mldr-de,miracl-fi,...`; MIRACL reads each whole corpus, large for de, en, es, fr and ru).
 
 ## Extend
 
@@ -67,7 +69,19 @@ Three traits meet in `evaluate`:
   Gleaph ships today (`1 + tf` per matched term); `Bm25` stores quantized BM25 tf components and
   scales them by IDF at query time.
 
-`--analyzer` picks the analyzers (default `simple`); the `ipadic-*` ones need the compiled
+`--analyzer` picks the analyzers (default `simple`). `WordAnalyzer` (`words`) is the
+language-independent baseline for every script (UAX #29 words, numbers whole, CJK bigrams,
+grapheme bigrams for Thai, Lao, Khmer and Myanmar) with modifiers for the knobs Lucene's language
+analyzers turn: `+snowball` (stem only; `+dual` adds the surface as the same kind of term,
+`+surface` as a term of its own), `+fold` (diacritics), `+stop` (Stopwords ISO) and `+hangul`
+(syllable bigrams). Stemmers and stop words follow the dataset's language, taken from the
+directory name's suffix (`mldr-de`), English otherwise, or `--language`:
+
+```sh
+just eval --scoring rank-bm25 --analyzer words,words+snowball,words+snowball+surface,words+hangul
+```
+
+The `ipadic-*` ones need the compiled
 dictionary (`just ipadic` fetches it into `target/ipadic`):
 
 ```sh
