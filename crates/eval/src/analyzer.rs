@@ -1,12 +1,12 @@
 //! Text to indexable units.
 
-mod koine;
 mod morph;
 mod words;
 
-pub use koine::KoineAnalyzer;
 pub use morph::{CjkBigrams, MorphAnalyzer};
-pub use words::{Diacritics, Forms, Hangul, Language, StopWords, Stemming, WordAnalyzer, WordOptions};
+pub use words::{
+    Diacritics, Forms, Hangul, Language, Stemming, StopWords, WordAnalyzer, WordOptions,
+};
 
 use crate::error::EvalError;
 
