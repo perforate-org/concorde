@@ -25,7 +25,7 @@
 mod layout;
 mod skip;
 
-use crate::block::{LOGICAL_BLOCK_SIZE, block_start};
+use crate::block::{LOGICAL_BLOCK_SIZE, block_start, posting_block};
 use crate::error::{AppendError, CorruptPostings, EncodeError};
 use crate::posting::{Posting, PostingReader};
 use alloc::vec::Vec;
@@ -358,8 +358,18 @@ impl<'a, L: Fixed> Cursor<'a, L> {
         Ok(None)
     }
 
-    /// Jumps to the block that can hold `target` when it lies ahead of the cursor.
+    /// Jumps to the block that can hold `target` when it lies ahead of the cursor's block.
     fn jump(&mut self, target: u32) -> Result<(), CorruptPostings> {
+        // A target inside the frontier's block is reached by decoding on: searching the trailer
+        // would land on that block again. Probing a long list for nearby candidates, as a long
+        // query does for every candidate, is mostly this case.
+        if u32::try_from(posting_block(self.pos))
+            .ok()
+            .and_then(|block| self.skip.block_end(self.data, block))
+            .is_some_and(|end| target <= end)
+        {
+            return Ok(());
+        }
         if let Some(landing) = self.skip.landing(self.data, target)?
             && landing.offset() > self.offset
         {
