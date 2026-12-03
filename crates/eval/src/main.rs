@@ -23,8 +23,9 @@
 //!   document.
 
 use concorde_eval::{
-    Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Emission, EvalError, MorphAnalyzer,
-    RankIndex, Report, Retriever, RunConfig, SimpleAnalyzer, TfSum, evaluate,
+    Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Emission, EvalError, Forms, Hangul,
+    KoineAnalyzer, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig,
+    SimpleAnalyzer, Stemming, StopWords, TfSum, WordAnalyzer, WordOptions, evaluate,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -43,6 +44,8 @@ enum ScoringChoice {
 #[derive(Debug, Clone, Copy)]
 enum AnalyzerChoice {
     Simple,
+    Koine,
+    Words(WordOptions),
     Ipadic(Emission, CjkBigrams),
 }
 
@@ -52,6 +55,7 @@ struct Args {
     scorings: Vec<ScoringChoice>,
     analyzers: Vec<AnalyzerChoice>,
     ipadic: Option<PathBuf>,
+    language: Option<String>,
     k1: f64,
     b: f64,
     passes: u32,
@@ -70,6 +74,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         ],
         analyzers: vec![AnalyzerChoice::Simple],
         ipadic: std::env::var_os("MORPH_DICT_IPADIC").map(PathBuf::from),
+        language: None,
         k1: defaults.k1(),
         b: defaults.b(),
         passes: 1,
@@ -83,6 +88,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--scoring" => args.scorings = scorings(&value()?)?,
             "--analyzer" => args.analyzers = analyzers(&value()?)?,
             "--ipadic" => args.ipadic = Some(PathBuf::from(value()?)),
+            "--language" => args.language = Some(value()?),
             "--k1" => args.k1 = number(&value()?)?,
             "--b" => args.b = number(&value()?)?,
             "--passes" => args.passes = number(&value()?)?,
@@ -118,6 +124,12 @@ fn analyzers(list: &str) -> Result<Vec<AnalyzerChoice>, String> {
             if name == "simple" {
                 return Ok(AnalyzerChoice::Simple);
             }
+            if name == "koine" {
+                return Ok(AnalyzerChoice::Koine);
+            }
+            if let Some(rest) = name.strip_prefix("words") {
+                return words(rest).map(AnalyzerChoice::Words);
+            }
             let unknown = || format!("unknown analyzer {name:?} (simple, ipadic-lemma, ipadic-surface, ipadic-lemma+surface, each ipadic one with an optional +bigram)");
             let rest = name.strip_prefix("ipadic-").ok_or_else(unknown)?;
             let (rest, bigrams) = rest
@@ -134,14 +146,51 @@ fn analyzers(list: &str) -> Result<Vec<AnalyzerChoice>, String> {
         .collect()
 }
 
+/// `words` modifiers: `+fold`, one of `+minimal`/`+porter`/`+snowball`, then `+dual` or
+/// `+surface`, and `+stop`.
+fn words(rest: &str) -> Result<WordOptions, String> {
+    let mut options = WordOptions::plain();
+    for modifier in rest.split('+').filter(|m| !m.is_empty()) {
+        options = match modifier {
+            "fold" => options.with_diacritics(Diacritics::Fold),
+            "minimal" => options.with_stemming(Stemming::Minimal),
+            "porter" => options.with_stemming(Stemming::GleaphPorter),
+            "snowball" => options.with_stemming(Stemming::Snowball),
+            "dual" => options.with_forms(Forms::SurfaceAndStem),
+            "surface" => options.with_forms(Forms::StemAndSurfaceField),
+            "stop" => options.with_stop_words(StopWords::Drop),
+            "hangul" => options.with_hangul(Hangul::Bigrams),
+            other => return Err(format!("unknown words modifier {other:?}")),
+        };
+    }
+    Ok(options)
+}
+
+/// The language of a dataset directory: the suffix of `mldr-de`, `miracl-sw`; English for the
+/// BEIR sets.
+fn language_of(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('-'))
+        .map_or_else(|| "en".to_owned(), |(_, code)| code.to_owned())
+}
+
 fn number<T: core::str::FromStr>(text: &str) -> Result<T, String> {
     text.parse()
         .map_err(|_| format!("{text:?} is not a number"))
 }
 
-fn open(choice: AnalyzerChoice, ipadic: Option<&Path>) -> Result<Box<dyn Analyzer>, EvalError> {
+fn open(
+    choice: AnalyzerChoice,
+    ipadic: Option<&Path>,
+    language: &str,
+) -> Result<Box<dyn Analyzer>, EvalError> {
     Ok(match choice {
         AnalyzerChoice::Simple => Box::new(SimpleAnalyzer::new()),
+        AnalyzerChoice::Koine => Box::new(KoineAnalyzer::new()),
+        AnalyzerChoice::Words(options) => {
+            Box::new(WordAnalyzer::new(Language::new(language), options))
+        }
         AnalyzerChoice::Ipadic(emission, bigrams) => {
             let dir = ipadic.ok_or_else(|| {
                 EvalError::Engine(
@@ -167,13 +216,14 @@ fn engine<'a>(
 
 fn run(args: &Args) -> Result<Report, EvalError> {
     let config = RunConfig::with_passes(args.passes);
-    let analyzers = args
-        .analyzers
-        .iter()
-        .map(|choice| open(*choice, args.ipadic.as_deref()))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut report = Report::new();
     for dir in &args.datasets {
+        let language = args.language.clone().unwrap_or_else(|| language_of(dir));
+        let analyzers = args
+            .analyzers
+            .iter()
+            .map(|choice| open(*choice, args.ipadic.as_deref(), &language))
+            .collect::<Result<Vec<_>, _>>()?;
         let dataset = Dataset::load_beir(dir, &args.split)?;
         for analyzer in &analyzers {
             for scoring in &args.scorings {
