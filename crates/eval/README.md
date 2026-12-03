@@ -73,8 +73,8 @@ Three traits meet in `evaluate`:
 language-independent baseline for every script (UAX #29 words, numbers whole, CJK bigrams,
 grapheme bigrams for Thai, Lao, Khmer and Myanmar) with modifiers for the knobs Lucene's language
 analyzers turn: `+snowball` (stem only; `+dual` adds the surface as the same kind of term,
-`+surface` as a term of its own), `+fold` (diacritics), `+stop` (Stopwords ISO) and `+hangul`
-(syllable bigrams). Stemmers and stop words follow the dataset's language, taken from the
+`+surface` as a term of its own), `+fold` (diacritics), `+stop` (the Snowball stop list, which
+Gleaph's `WITHOUT STOP WORDS` drops) and `+hangul` (syllable bigrams). Stemmers and stop words follow the dataset's language, taken from the
 directory name's suffix (`mldr-de`), English otherwise, or `--language`:
 
 ```sh

@@ -57,7 +57,8 @@ impl Language {
         })
     }
 
-    /// The language's Stopwords ISO list (empty when there is none).
+    /// The language's Snowball stop list, as NLTK and PostgreSQL ship it (empty when there is
+    /// none). Gleaph drops the same lists.
     fn stop_words(&self) -> &'static [&'static str] {
         stop_words::lookup(&self.code).unwrap_or_default()
     }
@@ -104,7 +105,9 @@ pub enum Diacritics {
 pub enum StopWords {
     /// Kept.
     Keep,
-    /// Dropped (the Stopwords ISO list: large, about 1,300 English words).
+    /// Dropped: the Snowball list of the language (179 English words). The Stopwords ISO list
+    /// measured before it (about 1,300 English words, `computer` and `research` among them)
+    /// drops words a query means.
     Drop,
 }
 
