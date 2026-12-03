@@ -5,6 +5,23 @@ use crate::error::EvalError;
 use morph_dict::{ByteImage, DictionaryProfile, Emission, HeapImage, container, normalize};
 use std::path::Path;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Whether grapheme bigrams follow a word's morphemes (a Hangul word's syllables, a Thai run's
+/// clusters).
+///
+/// Measured on MIRACL-ko and MLDR-ko, bigrams beside the morphemes trade short-document
+/// precision for long-document recall (MIRACL-ko −0.035 nDCG@10, MLDR-ko +0.011) at twice the
+/// postings and four to six times the query latency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SyllableBigrams {
+    /// Morphemes only.
+    Without,
+    /// Morphemes, then the word's syllable bigrams behind the bigram prefix, terms of their
+    /// own as in Gleaph's Japanese layer.
+    With,
+}
 
 /// Whether a [`MorphAnalyzer`] also emits the CJK bigrams of [`super::SimpleAnalyzer`].
 ///
@@ -112,6 +129,31 @@ pub(super) fn open_dictionary(
         container::build(&images).map_err(dictionary)?,
     ));
     morph_dict::Analyzer::open(&image, profile).map_err(dictionary)
+}
+
+/// The units of `text` under `analyzer`'s profile, then with `bigrams` its grapheme bigrams
+/// (a lone cluster stays a unigram) behind [`BIGRAM_FIELD`], terms of their own as in
+/// Gleaph's Japanese layer.
+pub(super) fn push_units(
+    analyzer: &morph_dict::Analyzer,
+    bigrams: SyllableBigrams,
+    text: &str,
+    out: &mut Vec<String>,
+) -> Result<(), EvalError> {
+    out.extend(analyzer.analyze(text).map_err(dictionary)?);
+    if bigrams == SyllableBigrams::Without {
+        return Ok(());
+    }
+    let clusters: Vec<&str> = text.graphemes(true).collect();
+    match clusters.as_slice() {
+        [] => {}
+        [only] => out.push(format!("{BIGRAM_FIELD}{only}")),
+        many => out.extend(
+            many.windows(2)
+                .map(|pair| format!("{BIGRAM_FIELD}{}", pair.concat())),
+        ),
+    }
+    Ok(())
 }
 
 pub(super) fn dictionary(error: impl core::fmt::Display) -> EvalError {

@@ -1,13 +1,13 @@
 //! Text to indexable units.
 
-mod korean;
 mod morph;
+mod script;
 mod words;
 
-pub use korean::{KoreanDictionary, SyllableBigrams};
-pub use morph::{CjkBigrams, MorphAnalyzer};
+pub use morph::{CjkBigrams, MorphAnalyzer, SyllableBigrams};
+pub use script::ScriptDictionary;
 pub use words::{
-    Diacritics, Forms, Hangul, Language, Stemming, StopWords, WordAnalyzer, WordOptions,
+    Diacritics, Forms, Hangul, Language, Stemming, StopWords, Thai, WordAnalyzer, WordOptions,
 };
 
 use crate::error::EvalError;

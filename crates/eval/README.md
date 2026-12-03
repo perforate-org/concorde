@@ -100,6 +100,16 @@ just eval --scoring rank-bm25 --kodic path/to/mecab-ko-dic \
     --analyzer words+hangul,words+kodic,words+kodic+bigram target/eval-datasets/miracl-ko
 ```
 
+`+thdic` segments Thai runs into words with morph-dict's Thai dictionary under its Thai profile,
+the one Gleaph loads; `+thdic+bigram` adds the grapheme bigrams as terms of their own. morph-dict's
+`just thai` builds the dictionary (PyThaiNLP 5.4.0 word lists, CC0); pass its directory as
+`--thdic DIR` or `MORPH_DICT_THAI`:
+
+```sh
+just eval --scoring rank-bm25 --thdic path/to/dict-thai \
+    --analyzer words,words+thdic,words+thdic+bigram target/eval-datasets/miracl-th
+```
+
 By default the command line runs three scorings per dataset: `tf-sum` (Gleaph today), `bm25` (length
 normalization baked into each posting's byte at index time) and `rank-bm25` (`concorde-rank`,
 normalized at query time from per-document norms). The last two differ in where normalization
