@@ -330,6 +330,39 @@ fn a_floor_keeps_ties_and_skips_blocks_below_it() {
     );
 }
 
+#[test]
+fn a_long_query_scores_windows_like_single_candidates() {
+    // Twelve overlapping lists over several docid windows, with gaps wider than a window.
+    let terms: Vec<Term> = (0u32..12)
+        .map(|t| {
+            let docids = (0u32..9)
+                .flat_map(|chunk| (0u32..100).map(move |i| chunk * 9000 + i * (7 + t) + t))
+                .collect();
+            Term {
+                tfs: (0u32..900).map(|i| 1 + (i * (t + 3)) % 9).collect(),
+                docids,
+                weight: t % 4,
+            }
+        })
+        .collect();
+    let parts = identity();
+    for k in [1, 10, 100, 2000] {
+        let expected = oracle(&terms, &parts, k);
+        for bounds in [Bounds::Tight, Bounds::Loose, Bounds::Missing] {
+            assert_eq!(
+                drive(&terms, &parts, k, bounds).0,
+                expected,
+                "k {k}, {bounds:?}"
+            );
+        }
+        for floor in [5, 40] {
+            let expected = oracle_at_least(&terms, &parts, k, floor);
+            let (hits, _) = drive_at_least(&terms, &parts, k, Bounds::Tight, floor);
+            assert_eq!(hits, expected, "k {k}, floor {floor}");
+        }
+    }
+}
+
 fn terms() -> impl Strategy<Value = Vec<Term>> {
     let term = (
         proptest::collection::vec((1u32..300, 0u32..300), 1..800),
@@ -350,7 +383,9 @@ fn terms() -> impl Strategy<Value = Vec<Term>> {
                 weight,
             }
         });
-    proptest::collection::vec(term, 1..6)
+    // Up to 15 terms: long queries keep many lists essential, which the driver scores a docid
+    // window at a time.
+    proptest::collection::vec(term, 1..16)
 }
 
 proptest! {
