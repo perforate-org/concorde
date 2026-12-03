@@ -1,13 +1,11 @@
 //! Text to indexable units.
 
-mod korean;
 mod morph;
-mod thai;
+mod script;
 mod words;
 
-pub use korean::{KoreanDictionary, SyllableBigrams};
-pub use morph::{CjkBigrams, MorphAnalyzer};
-pub use thai::ThaiDictionary;
+pub use morph::{CjkBigrams, MorphAnalyzer, SyllableBigrams};
+pub use script::ScriptDictionary;
 pub use words::{
     Diacritics, Forms, Hangul, Language, Stemming, StopWords, Thai, WordAnalyzer, WordOptions,
 };

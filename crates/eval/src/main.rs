@@ -37,9 +37,9 @@
 
 use concorde_eval::{
     Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Emission, EvalError, Forms,
-    Hangul, KoreanDictionary, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig,
-    SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, TfSum, Thai, ThaiDictionary,
-    WordAnalyzer, WordOptions, evaluate,
+    Hangul, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig, ScriptDictionary,
+    SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, TfSum, Thai, WordAnalyzer, WordOptions,
+    evaluate,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -207,40 +207,55 @@ fn number<T: core::str::FromStr>(text: &str) -> Result<T, String> {
 /// The dictionaries a run's analyzers read, each opened once.
 struct Dictionaries<'a> {
     ipadic: Option<&'a Path>,
-    kodic: Option<KoreanDictionary>,
-    thdic: Option<ThaiDictionary>,
+    kodic: Option<ScriptDictionary>,
+    thdic: Option<ScriptDictionary>,
 }
 
 impl<'a> Dictionaries<'a> {
     fn open(args: &'a Args) -> Result<Self, EvalError> {
-        let needs_kodic = args.analyzers.iter().any(|choice| {
-            matches!(choice, AnalyzerChoice::Words(options) if matches!(options.hangul(), Hangul::Dictionary(_)))
-        });
-        let kodic = if needs_kodic {
-            let dir = args.kodic.as_deref().ok_or_else(|| {
-                EvalError::Engine("+kodic needs --kodic DIR or MORPH_DICT_KODIC".to_owned())
-            })?;
-            Some(KoreanDictionary::open(dir)?)
-        } else {
-            None
-        };
-        let needs_thdic = args.analyzers.iter().any(|choice| {
-            matches!(choice, AnalyzerChoice::Words(options) if matches!(options.thai(), Thai::Dictionary(_)))
-        });
-        let thdic = if needs_thdic {
-            let dir = args.thdic.as_deref().ok_or_else(|| {
-                EvalError::Engine("+thdic needs --thdic DIR or MORPH_DICT_THAI".to_owned())
-            })?;
-            Some(ThaiDictionary::open(dir)?)
-        } else {
-            None
-        };
+        let kodic = open_script(
+            args,
+            |options| matches!(options.hangul(), Hangul::Dictionary(_)),
+            (
+                args.kodic.as_deref(),
+                "+kodic needs --kodic DIR or MORPH_DICT_KODIC",
+            ),
+            ScriptDictionary::korean,
+        )?;
+        let thdic = open_script(
+            args,
+            |options| matches!(options.thai(), Thai::Dictionary(_)),
+            (
+                args.thdic.as_deref(),
+                "+thdic needs --thdic DIR or MORPH_DICT_THAI",
+            ),
+            ScriptDictionary::thai,
+        )?;
         Ok(Self {
             ipadic: args.ipadic.as_deref(),
             kodic,
             thdic,
         })
     }
+}
+
+/// The script dictionary in `dir` opened by `open` when some `words` analyzer `reads` it;
+/// `missing` is the error when no directory names it.
+fn open_script(
+    args: &Args,
+    reads: fn(WordOptions) -> bool,
+    (dir, missing): (Option<&Path>, &str),
+    open: fn(&Path) -> Result<ScriptDictionary, EvalError>,
+) -> Result<Option<ScriptDictionary>, EvalError> {
+    let needed = args
+        .analyzers
+        .iter()
+        .any(|choice| matches!(choice, AnalyzerChoice::Words(options) if reads(*options)));
+    if !needed {
+        return Ok(None);
+    }
+    let dir = dir.ok_or_else(|| EvalError::Engine(missing.to_owned()))?;
+    open(dir).map(Some)
 }
 
 fn open(

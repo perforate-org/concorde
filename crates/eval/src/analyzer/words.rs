@@ -2,8 +2,8 @@
 //! turn (stemming, stop words, diacritic folding), and bigrams for scripts written without
 //! spaces.
 
-use super::korean::{KoreanDictionary, SyllableBigrams};
-use super::thai::ThaiDictionary;
+use super::morph::SyllableBigrams;
+use super::script::ScriptDictionary;
 use super::{Analyzer, Class, cjk_units, class};
 use crate::error::EvalError;
 use std::collections::HashSet;
@@ -259,8 +259,8 @@ pub struct WordAnalyzer {
     options: WordOptions,
     stemmer: Option<rust_stemmers::Stemmer>,
     stops: HashSet<&'static str>,
-    korean: Option<KoreanDictionary>,
-    thai: Option<ThaiDictionary>,
+    korean: Option<ScriptDictionary>,
+    thai: Option<ScriptDictionary>,
 }
 
 impl core::fmt::Debug for WordAnalyzer {
@@ -296,7 +296,7 @@ impl WordAnalyzer {
 
     /// The same analyzer with the Korean dictionary [`Hangul::Dictionary`] reads.
     #[must_use]
-    pub fn with_korean(self, korean: KoreanDictionary) -> Self {
+    pub fn with_korean(self, korean: ScriptDictionary) -> Self {
         Self {
             korean: Some(korean),
             ..self
@@ -305,7 +305,7 @@ impl WordAnalyzer {
 
     /// The same analyzer with the Thai dictionary [`Thai::Dictionary`] reads.
     #[must_use]
-    pub fn with_thai(self, thai: ThaiDictionary) -> Self {
+    pub fn with_thai(self, thai: ScriptDictionary) -> Self {
         Self {
             thai: Some(thai),
             ..self
