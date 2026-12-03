@@ -17,7 +17,7 @@ workspace = true
 [dependencies]
 concorde-index = { path = "../index" }
 concorde-rank = { path = "../rank" }
-morph-dict = { git = "https://github.com/perforate-org/morph-dict", rev = "f5dad9db3c2f97d4dce4b31c1fd257153dc8a53a" }
+morph-dict = { git = "https://github.com/perforate-org/morph-dict", rev = "8cf7dd78bbe5fd956c4bbb15d7d56cc00f06482c" }
 rust-stemmers = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

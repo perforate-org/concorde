@@ -90,6 +90,16 @@ just eval --scoring bm25 --ipadic target/ipadic \
     --analyzer simple,ipadic-lemma,ipadic-surface,ipadic-lemma+surface,ipadic-lemma+bigram
 ```
 
+`+kodic` sends Hangul words through mecab-ko-dic under Gleaph's Korean profile (stems of
+inflected words, particles and endings dropped); `+kodic+bigram` adds the syllable bigrams as
+terms of their own. It needs the dictionary compiled with `mecab-dict-index` (mecab-ko-dic
+2.1.1-20180720, Apache-2.0) in `--kodic DIR` or `MORPH_DICT_KODIC`:
+
+```sh
+just eval --scoring rank-bm25 --kodic path/to/mecab-ko-dic \
+    --analyzer words+hangul,words+kodic,words+kodic+bigram target/eval-datasets/miracl-ko
+```
+
 By default the command line runs three scorings per dataset: `tf-sum` (Gleaph today), `bm25` (length
 normalization baked into each posting's byte at index time) and `rank-bm25` (`concorde-rank`,
 normalized at query time from per-document norms). The last two differ in where normalization

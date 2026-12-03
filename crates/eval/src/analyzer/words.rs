@@ -2,6 +2,7 @@
 //! turn (stemming, stop words, diacritic folding), and bigrams for scripts written without
 //! spaces.
 
+use super::korean::{KoreanDictionary, SyllableBigrams};
 use super::{Analyzer, Class, cjk_units, class};
 use crate::error::EvalError;
 use std::collections::HashSet;
@@ -115,6 +116,9 @@ pub enum Hangul {
     Words,
     /// Syllable bigrams, as Lucene's `CJKAnalyzer` cuts them.
     Bigrams,
+    /// The lemmas of mecab-ko-dic under Gleaph's Korean profile, optionally followed by the
+    /// syllable bigrams (the analyzer needs [`WordAnalyzer::with_korean`]).
+    Dictionary(SyllableBigrams),
 }
 
 /// A [`WordAnalyzer`]'s configuration.
@@ -171,6 +175,12 @@ impl WordOptions {
         Self { hangul, ..self }
     }
 
+    /// How Hangul words are cut.
+    #[must_use]
+    pub const fn hangul(self) -> Hangul {
+        self.hangul
+    }
+
     /// The modifiers of the analyzer's name, `+snowball+surface` say.
     fn suffix(self) -> String {
         let stemming = match self.stemming {
@@ -195,6 +205,8 @@ impl WordOptions {
         let hangul = match self.hangul {
             Hangul::Words => "",
             Hangul::Bigrams => "+hangul",
+            Hangul::Dictionary(SyllableBigrams::Without) => "+kodic",
+            Hangul::Dictionary(SyllableBigrams::With) => "+kodic+bigram",
         };
         [fold, stemming[0], stemming[1], stop, hangul].concat()
     }
@@ -213,6 +225,7 @@ pub struct WordAnalyzer {
     options: WordOptions,
     stemmer: Option<rust_stemmers::Stemmer>,
     stops: HashSet<&'static str>,
+    korean: Option<KoreanDictionary>,
 }
 
 impl core::fmt::Debug for WordAnalyzer {
@@ -241,26 +254,51 @@ impl WordAnalyzer {
             options,
             stemmer,
             stops,
+            korean: None,
         }
     }
 
+    /// The same analyzer with the Korean dictionary [`Hangul::Dictionary`] reads.
+    #[must_use]
+    pub fn with_korean(self, korean: KoreanDictionary) -> Self {
+        Self {
+            korean: Some(korean),
+            ..self
+        }
+    }
+
+    /// The units of a Hangul word, unless [`Hangul::Words`] leaves it to the other words.
+    fn push_hangul(&self, word: &str, out: &mut Vec<String>) -> Result<Taken, EvalError> {
+        match self.options.hangul {
+            Hangul::Words => return Ok(Taken::No),
+            Hangul::Bigrams => out.extend(grapheme_bigrams(word)),
+            Hangul::Dictionary(bigrams) => self
+                .korean
+                .as_ref()
+                .ok_or_else(|| {
+                    EvalError::Engine("Hangul::Dictionary needs a Korean dictionary".to_owned())
+                })?
+                .push_units(bigrams, word, out)?,
+        }
+        Ok(Taken::Yes)
+    }
+
     /// The units of one word that is neither CJK nor unspaced.
-    fn push_word(&self, word: &str, out: &mut Vec<String>) {
+    fn push_word(&self, word: &str, out: &mut Vec<String>) -> Result<(), EvalError> {
         // A possessive `'s` goes, as in Lucene's English analyzer.
         let word = word
             .strip_suffix("'s")
             .or_else(|| word.strip_suffix("’s"))
             .unwrap_or(word);
         if self.stops.contains(word) {
-            return;
+            return Ok(());
         }
-        if self.options.hangul == Hangul::Bigrams && word.chars().any(is_hangul) {
-            out.extend(grapheme_bigrams(word));
-            return;
+        if word.chars().any(is_hangul) && self.push_hangul(word, out)? == Taken::Yes {
+            return Ok(());
         }
         let Some(stemmer) = &self.stemmer else {
             out.push(word.to_owned());
-            return;
+            return Ok(());
         };
         let stem = stemmer.stem(word).into_owned();
         match self.options.forms {
@@ -275,6 +313,7 @@ impl WordAnalyzer {
                 out.push(stem);
             }
         }
+        Ok(())
     }
 }
 
@@ -300,11 +339,18 @@ impl Analyzer for WordAnalyzer {
                 Cut::Unspaced => out.extend(grapheme_bigrams(chunk)),
                 Cut::Spaced => chunk
                     .unicode_words()
-                    .for_each(|word| self.push_word(word, &mut out)),
+                    .try_for_each(|word| self.push_word(word, &mut out))?,
             }
         }
         Ok(out)
     }
+}
+
+/// Whether a word's units were already emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    Yes,
+    No,
 }
 
 /// How a stretch of text is cut.
