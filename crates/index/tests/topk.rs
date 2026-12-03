@@ -363,6 +363,23 @@ fn a_long_query_scores_windows_like_single_candidates() {
     }
 }
 
+#[test]
+fn a_block_whose_bound_just_reaches_the_heap_is_scored() {
+    // Contributions cap at 3, so each list bounds 3. Document 0 fills the one-hit heap with 3;
+    // document 5000 then needs 4: its posting in `strong` adds 3, and `weak`'s posting adds 1,
+    // exactly its block's bound and exactly what is missing.
+    let parts = TfParts::new(core::array::from_fn(|tf| u32::try_from(tf.min(3)).unwrap()));
+    let strong = term(vec![5_000], 3, 0);
+    let mut weak = term((0..128).chain([5_000]).collect(), 1, 0);
+    weak.tfs[0] = 3;
+    // Listed strong first: with equal bounds the driver keeps that order, so `strong` is only
+    // probed and `weak` proposes document 5000.
+    let terms = [strong, weak];
+    let (hits, _) = drive(&terms, &parts, 1, Bounds::Tight);
+    assert_eq!(hits, vec![(4, 5_000)]);
+    assert_eq!(hits, oracle(&terms, &parts, 1));
+}
+
 fn terms() -> impl Strategy<Value = Vec<Term>> {
     let term = (
         proptest::collection::vec((1u32..300, 0u32..300), 1..800),
