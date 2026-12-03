@@ -7,7 +7,8 @@ mod words;
 pub use morph::{CjkBigrams, MorphAnalyzer, SyllableBigrams};
 pub use script::ScriptDictionary;
 pub use words::{
-    Diacritics, Forms, Hangul, Language, Stemming, StopWords, Thai, WordAnalyzer, WordOptions,
+    Diacritics, Elision, Forms, Hangul, Language, Stemming, StopWords, Thai, WordAnalyzer,
+    WordOptions,
 };
 
 use crate::error::EvalError;

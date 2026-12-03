@@ -19,7 +19,8 @@
 //!   grapheme bigrams for Thai, Lao, Khmer and Myanmar. `+snowball` stems with the dataset
 //!   language's Snowball stemmer, emitting the stem only, `+dual` the surface and the stem as
 //!   the same kind of term, `+surface` the surface as a term of its own; `+fold` drops
-//!   diacritics, `+stop` the language's Snowball stop list, `+hangul` cuts Hangul into syllable bigrams.
+//!   diacritics, `+stop` the language's Snowball stop list, `+elision` the elided article in
+//!   front of a French or Italian word (`l'homme` → `homme`, as Lucene does), `+hangul` cuts Hangul into syllable bigrams.
 //!   `+kodic` analyzes Hangul words with the compiled mecab-ko-dic in `--kodic DIR`
 //!   (`MORPH_DICT_KODIC` when the flag is absent) under Gleaph's Korean profile; `+kodic+bigram`
 //!   adds the syllable bigrams as terms of their own. `+thdic` segments Thai runs with
@@ -36,15 +37,15 @@
 //!   document.
 
 use concorde_eval::{
-    Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Emission, EvalError, Forms,
-    Hangul, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig, ScriptDictionary,
-    SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, TfSum, Thai, WordAnalyzer, WordOptions,
-    evaluate,
+    Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Elision, Emission, EvalError,
+    Forms, Hangul, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig,
+    ScriptDictionary, SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, TfSum, Thai,
+    WordAnalyzer, WordOptions, evaluate,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--language CODE] [--passes N] [--json PATH] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--language CODE] [--passes N] [--json PATH] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -162,7 +163,7 @@ fn analyzers(list: &str) -> Result<Vec<AnalyzerChoice>, String> {
         .collect()
 }
 
-/// `words` modifiers: `+fold`, `+snowball` with `+dual` or `+surface`, `+stop`, `+hangul` or
+/// `words` modifiers: `+fold`, `+snowball` with `+dual` or `+surface`, `+stop`, `+elision`, `+hangul` or
 /// `+kodic`, and `+thdic`; a `+bigram` adds bigrams to the dictionary named just before it.
 fn words(rest: &str) -> Result<WordOptions, String> {
     let mut options = WordOptions::plain();
@@ -174,6 +175,7 @@ fn words(rest: &str) -> Result<WordOptions, String> {
             "dual" => options.with_forms(Forms::SurfaceAndStem),
             "surface" => options.with_forms(Forms::StemAndSurfaceField),
             "stop" => options.with_stop_words(StopWords::Drop),
+            "elision" => options.with_elision(Elision::Strip),
             "hangul" => options.with_hangul(Hangul::Bigrams),
             "kodic" => options.with_hangul(Hangul::Dictionary(SyllableBigrams::Without)),
             "thdic" => options.with_thai(Thai::Dictionary(SyllableBigrams::Without)),

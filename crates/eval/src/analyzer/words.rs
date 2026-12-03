@@ -58,6 +58,22 @@ impl Language {
         })
     }
 
+    /// The articles and other short words the language elides before a vowel (`l'homme`,
+    /// `dell'anno`), as Lucene's French and Italian analyzers strip them; empty for a language
+    /// without elision. Gleaph strips the same lists.
+    fn elided(&self) -> &'static [&'static str] {
+        match self.code.as_str() {
+            "fr" => &[
+                "c", "d", "j", "jusqu", "l", "lorsqu", "m", "n", "puisqu", "qu", "quoiqu", "s", "t",
+            ],
+            "it" => &[
+                "agl", "all", "c", "coll", "d", "dagl", "dall", "degl", "dell", "gl", "l", "m",
+                "negl", "nell", "pell", "s", "sugl", "sull", "t", "un", "v",
+            ],
+            _ => &[],
+        }
+    }
+
     /// The language's Snowball stop list, as NLTK and `PostgreSQL` ship it (empty when there is
     /// none). Gleaph drops the same lists.
     fn stop_words(&self) -> &'static [&'static str] {
@@ -112,6 +128,17 @@ pub enum StopWords {
     Drop,
 }
 
+/// Whether an elided article goes from the front of a word (`l'homme` → `homme`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Elision {
+    /// Kept: UAX #29 keeps `l'homme` one word.
+    Keep,
+    /// Stripped when the part before the first apostrophe is one of the language's elided
+    /// words, as Lucene's `ElisionFilter` does.
+    Strip,
+}
+
 /// How Hangul words are cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -144,6 +171,7 @@ pub struct WordOptions {
     forms: Forms,
     diacritics: Diacritics,
     stop_words: StopWords,
+    elision: Elision,
     hangul: Hangul,
     thai: Thai,
 }
@@ -157,6 +185,7 @@ impl WordOptions {
             forms: Forms::Stem,
             diacritics: Diacritics::Keep,
             stop_words: StopWords::Keep,
+            elision: Elision::Keep,
             hangul: Hangul::Words,
             thai: Thai::Bigrams,
         }
@@ -184,6 +213,12 @@ impl WordOptions {
     #[must_use]
     pub const fn with_stop_words(self, stop_words: StopWords) -> Self {
         Self { stop_words, ..self }
+    }
+
+    /// With `elision`.
+    #[must_use]
+    pub const fn with_elision(self, elision: Elision) -> Self {
+        Self { elision, ..self }
     }
 
     /// With `hangul`.
@@ -231,6 +266,10 @@ impl WordOptions {
             StopWords::Keep => "",
             StopWords::Drop => "+stop",
         };
+        let elision = match self.elision {
+            Elision::Keep => "",
+            Elision::Strip => "+elision",
+        };
         let hangul = match self.hangul {
             Hangul::Words => "",
             Hangul::Bigrams => "+hangul",
@@ -242,7 +281,7 @@ impl WordOptions {
             Thai::Dictionary(SyllableBigrams::Without) => "+thdic",
             Thai::Dictionary(SyllableBigrams::With) => "+thdic+bigram",
         };
-        [fold, stemming[0], stemming[1], stop, hangul, thai].concat()
+        [fold, elision, stemming[0], stemming[1], stop, hangul, thai].concat()
     }
 }
 
@@ -259,6 +298,7 @@ pub struct WordAnalyzer {
     options: WordOptions,
     stemmer: Option<rust_stemmers::Stemmer>,
     stops: HashSet<&'static str>,
+    elided: &'static [&'static str],
     korean: Option<ScriptDictionary>,
     thai: Option<ScriptDictionary>,
 }
@@ -284,11 +324,16 @@ impl WordAnalyzer {
             StopWords::Keep => HashSet::new(),
             StopWords::Drop => language.stop_words().iter().copied().collect(),
         };
+        let elided = match options.elision {
+            Elision::Keep => &[],
+            Elision::Strip => language.elided(),
+        };
         Self {
             language,
             options,
             stemmer,
             stops,
+            elided,
             korean: None,
             thai: None,
         }
@@ -346,8 +391,17 @@ impl WordAnalyzer {
         Ok(Taken::Yes)
     }
 
+    /// `word` without an elided article in front: what follows the first apostrophe (`'` or
+    /// `’`) when what precedes it is one of the language's elided words.
+    fn unelided<'w>(&self, word: &'w str) -> &'w str {
+        word.split_once(['\'', '’'])
+            .filter(|(article, rest)| !rest.is_empty() && self.elided.contains(article))
+            .map_or(word, |(_, rest)| rest)
+    }
+
     /// The units of one word that is neither CJK nor unspaced.
     fn push_word(&self, word: &str, out: &mut Vec<String>) -> Result<(), EvalError> {
+        let word = self.unelided(word);
         // A possessive `'s` goes, as in Lucene's English analyzer.
         let word = word
             .strip_suffix("'s")
@@ -550,6 +604,29 @@ mod tests {
     }
 
     #[test]
+    fn elided_articles_go_only_when_asked_and_only_in_their_language() {
+        let options = WordOptions::plain().with_elision(Elision::Strip);
+        assert_eq!(
+            analyze("fr", options, "L'homme d’eau jusqu'ici aujourd'hui"),
+            ["homme", "eau", "ici", "aujourd'hui"]
+        );
+        assert_eq!(
+            analyze("it", options, "dell'anno un'altra c'è"),
+            ["anno", "altra", "è"]
+        );
+        assert_eq!(analyze("fr", WordOptions::plain(), "l'homme"), ["l'homme"]);
+        // English has no elided articles; its possessive still goes.
+        assert_eq!(
+            analyze("en", options, "l'homme o'neill's"),
+            ["l'homme", "o'neill"]
+        );
+        let stemmed = options
+            .with_stemming(Stemming::Snowball)
+            .with_forms(Forms::StemAndSurfaceField);
+        assert_eq!(analyze("fr", stemmed, "l'hommes"), ["\u{1E}hommes", "homm"]);
+    }
+
+    #[test]
     fn thai_and_hangul_bigrams() {
         let options = WordOptions::plain().with_hangul(Hangul::Bigrams);
         assert_eq!(
@@ -569,10 +646,11 @@ mod tests {
             .with_stemming(Stemming::Snowball)
             .with_forms(Forms::StemAndSurfaceField)
             .with_stop_words(StopWords::Drop)
+            .with_elision(Elision::Strip)
             .with_hangul(Hangul::Bigrams);
         assert_eq!(
             WordAnalyzer::new(Language::new("en"), options).name(),
-            "words+fold+snowball+surface+stop+hangul"
+            "words+fold+elision+snowball+surface+stop+hangul"
         );
         assert_eq!(
             WordAnalyzer::new(Language::new("en"), WordOptions::plain()).name(),
