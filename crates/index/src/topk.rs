@@ -88,6 +88,11 @@ impl<R: PostingReader, S: Scorer> QueryList<R, S> {
         self.frontier
     }
 
+    /// The scorer's bound on every posting of the list.
+    fn list_bound(&self) -> u32 {
+        self.scorer.list_bound()
+    }
+
     /// Postings in the whole list.
     fn postings(&self) -> usize {
         usize::try_from(self.reader.len()).unwrap_or(usize::MAX)
@@ -247,11 +252,11 @@ pub fn topk_disjunctive_at_least<R: PostingReader, S: Scorer>(
     for list in lists.iter_mut() {
         list.refresh()?;
     }
-    lists.sort_by_key(|list| list.scorer.list_bound());
+    lists.sort_by_key(QueryList::list_bound);
     // `below[n]`: the bounds of the `n` weakest lists, summed.
     let below: Vec<u32> = core::iter::once(0)
         .chain(lists.iter().scan(0u32, |sum, list| {
-            *sum = sum.saturating_add(list.scorer.list_bound());
+            *sum = sum.saturating_add(list.list_bound());
             Some(*sum)
         }))
         .collect();

@@ -11,8 +11,6 @@ exclude_re = [
     'proofs::',
     # Hits never tie: they order by score, then docid, and a docid is scored once.
     'replace > with >= in admit',
-    # Swapping lists with equal frontiers leaves the order as valid as before.
-    'replace > with >= in sort_by_frontier',
     # Sizes the driver's heap up front; a wrong size only reallocates.
     'replace QueryList<R, S>::postings -> usize',
     # An impact cursor already at the asked block's gap finds the same entry after a rewind.

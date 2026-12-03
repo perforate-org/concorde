@@ -240,6 +240,21 @@ fn a_weak_frequent_term_is_only_probed() {
 }
 
 #[test]
+fn weak_terms_that_together_reach_the_heap_still_propose() {
+    // After document 10 the heap needs 6. The two weak terms bound 3 each: together they reach
+    // exactly 6, so document 20, which both hold, must still be found and beat document 10.
+    let parts = TfParts::new([0; 256]);
+    let terms = [
+        term(vec![10], 1, 5),
+        term(vec![20], 1, 3),
+        term(vec![20], 1, 3),
+    ];
+    let (hits, _) = drive(&terms, &parts, 1, Bounds::Tight);
+    assert_eq!(hits, [(6, 20)]);
+    assert_eq!(hits, oracle(&terms, &parts, 1));
+}
+
+#[test]
 fn edge_cases() {
     let parts = identity();
     let terms = [term(vec![1, 2], 1, 1)];
