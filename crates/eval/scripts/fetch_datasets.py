@@ -89,6 +89,18 @@ def tsv_rows(path: Path) -> Iterator[list[str]]:
                 yield line.rstrip("\n").split("\t")
 
 
+def miracl_shards(lang: str, cache: Path) -> Iterator[Path]:
+    """The cached shards docs-0, docs-1, ... of a MIRACL corpus; the first missing one ends it."""
+    for shard in itertools.count():
+        url = HF_URL.format(repo="miracl/miracl-corpus", path=f"miracl-corpus-v1.0-{lang}/docs-{shard}.jsonl.gz")
+        try:
+            yield download(url, cache)
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and shard > 0:
+                return
+            raise
+
+
 def fetch_miracl(lang: str, out: Path, cache: Path, args: argparse.Namespace) -> None:
     base = f"miracl-v1.0-{lang}"
     topics = download(HF_URL.format(repo="miracl/miracl", path=f"{base}/topics/topics.{base}-dev.tsv"), cache)
@@ -99,14 +111,7 @@ def fetch_miracl(lang: str, out: Path, cache: Path, args: argparse.Namespace) ->
         qrels.setdefault(q, {})[d] = int(g)
 
     def corpus() -> Iterator[dict]:
-        # The corpus is sharded into docs-0, docs-1, ...; the first missing shard ends it.
-        for shard in itertools.count():
-            try:
-                path = download(HF_URL.format(repo="miracl/miracl-corpus", path=f"miracl-corpus-v1.0-{lang}/docs-{shard}.jsonl.gz"), cache)
-            except urllib.error.HTTPError as error:
-                if error.code == 404 and shard > 0:
-                    return
-                raise
+        for path in miracl_shards(lang, cache):
             for doc in jsonl(path):
                 yield {"_id": doc["docid"], "title": doc.get("title", ""), "text": doc["text"]}
 
