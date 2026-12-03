@@ -2,7 +2,10 @@
 
 use super::{Analyzer, cjk_units};
 use crate::error::EvalError;
-use morph_dict::{ByteImage, DictionaryProfile, Emission, HeapImage, container, normalize};
+use morph_dict::{
+    ByteImage, DictionaryProfile, Emission, HeapImage, Workspace, container, normalize,
+};
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -92,7 +95,7 @@ impl Analyzer for MorphAnalyzer {
 
     fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError> {
         let normalized = normalize::prepass(text);
-        let mut units = self.analyzer.analyze(&normalized).map_err(dictionary)?;
+        let mut units = analyze(&self.analyzer, &normalized)?;
         normalize::fold_units(&mut units);
         match self.bigrams {
             CjkBigrams::Without => {}
@@ -140,7 +143,7 @@ pub(super) fn push_units(
     text: &str,
     out: &mut Vec<String>,
 ) -> Result<(), EvalError> {
-    out.extend(analyzer.analyze(text).map_err(dictionary)?);
+    out.extend(analyze(analyzer, text)?);
     if bigrams == SyllableBigrams::Without {
         return Ok(());
     }
@@ -154,6 +157,18 @@ pub(super) fn push_units(
         ),
     }
     Ok(())
+}
+
+thread_local! {
+    /// The analysis buffers, kept between documents as the Text Index canister keeps them.
+    static WORKSPACE: RefCell<Workspace> = RefCell::new(Workspace::new());
+}
+
+/// The units of `text` under `analyzer`, through this thread's workspace.
+fn analyze(analyzer: &morph_dict::Analyzer, text: &str) -> Result<Vec<String>, EvalError> {
+    WORKSPACE
+        .with_borrow_mut(|workspace| analyzer.analyze_in(text, workspace))
+        .map_err(dictionary)
 }
 
 pub(super) fn dictionary(error: impl core::fmt::Display) -> EvalError {
