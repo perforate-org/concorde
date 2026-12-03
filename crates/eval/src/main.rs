@@ -19,7 +19,7 @@
 //!   grapheme bigrams for Thai, Lao, Khmer and Myanmar. `+snowball` stems with the dataset
 //!   language's Snowball stemmer, emitting the stem only, `+dual` the surface and the stem as
 //!   the same kind of term, `+surface` the surface as a term of its own; `+fold` drops
-//!   diacritics, `+stop` the Stopwords ISO list, `+hangul` cuts Hangul into syllable bigrams.
+//!   diacritics, `+stop` the language's Snowball stop list, `+hangul` cuts Hangul into syllable bigrams.
 //!   `+kodic` analyzes Hangul words with the compiled mecab-ko-dic in `--kodic DIR`
 //!   (`MORPH_DICT_KODIC` when the flag is absent) under Gleaph's Korean profile; `+kodic+bigram`
 //!   adds the syllable bigrams as terms of their own.
