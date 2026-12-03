@@ -266,8 +266,9 @@ pub fn topk_disjunctive_at_least<R: PostingReader, S: Scorer>(
     Ok(hits)
 }
 
-/// One round over `lists` (ordered by bound, `below` their running sums): scores one candidate
-/// or skips blocks that cannot hold one; breaks once no remaining document can enter the heap.
+/// One round over `lists` (ordered by bound, `below` their running sums): splits off the weak
+/// lists and scores one candidate ([`candidate`]); breaks once no remaining document can enter
+/// the heap.
 #[inline(always)]
 fn step<R: PostingReader, S: Scorer>(
     lists: &mut [QueryList<R, S>],
@@ -292,19 +293,29 @@ fn step<R: PostingReader, S: Scorer>(
         drain(only, heap, k, floor)?;
         return Ok(ControlFlow::Break(()));
     }
+    let next = candidate(probed, essential, below, required)?;
+    if let ControlFlow::Continue(Some(hit)) = next {
+        offer(heap, k, floor, hit);
+    }
+    Ok(next.map_continue(|_| ()))
+}
+
+/// The next candidate the `essential` lists propose, with what the `probed` ones add to it (`None`
+/// when it cannot reach `required`), or no candidate after skipping blocks that cannot hold one;
+/// breaks once no remaining document can reach `required`.
+#[inline(always)]
+fn candidate<R: PostingReader, S: Scorer>(
+    probed: &mut [QueryList<R, S>],
+    essential: &mut [QueryList<R, S>],
+    below: &[u32],
+    required: u32,
+) -> Result<ControlFlow<(), Option<Hit>>, CorruptPostings> {
     let Some(docid) = essential.iter().filter_map(QueryList::frontier).min() else {
         return Ok(ControlFlow::Break(()));
     };
-    let probed_bound = below.get(weak).copied().unwrap_or(u32::MAX);
+    let probed_bound = below.get(probed.len()).copied().unwrap_or(u32::MAX);
     if !can_reach(essential, probed_bound, required) {
-        // Every frontier block running to the end of its list leaves nothing that can qualify.
-        let Some(jump) = essential.iter().filter_map(QueryList::next_block).min() else {
-            return Ok(ControlFlow::Break(()));
-        };
-        for list in essential.iter_mut() {
-            list.skip_to(jump)?;
-        }
-        return Ok(ControlFlow::Continue(()));
+        return skip_blocks(essential).map(|flow| flow.map_continue(|()| None));
     }
     let mut score = 0u32;
     for list in essential.iter_mut() {
@@ -312,8 +323,23 @@ fn step<R: PostingReader, S: Scorer>(
             score = score.saturating_add(list.take()?);
         }
     }
-    if let Some(score) = probe(probed, below, docid, score, required)? {
-        offer(heap, k, floor, Hit { score, docid });
+    let score = probe(probed, below, docid, score, required)?;
+    Ok(ControlFlow::Continue(
+        score.map(|score| Hit { score, docid }),
+    ))
+}
+
+/// Moves every list of `essential` past the earliest frontier block end; breaks when every
+/// frontier block runs to the end of its list, which leaves nothing that can qualify.
+#[inline(always)]
+fn skip_blocks<R: PostingReader, S: Scorer>(
+    essential: &mut [QueryList<R, S>],
+) -> Result<ControlFlow<()>, CorruptPostings> {
+    let Some(jump) = essential.iter().filter_map(QueryList::next_block).min() else {
+        return Ok(ControlFlow::Break(()));
+    };
+    for list in essential.iter_mut() {
+        list.skip_to(jump)?;
     }
     Ok(ControlFlow::Continue(()))
 }
