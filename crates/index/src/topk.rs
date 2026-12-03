@@ -14,24 +14,24 @@
 //! weak term (a stop word) then walks the strong terms' postings and leaves the long list alone.
 //!
 //! Bounds are also per list block (128 postings, [`posting_block`]), so each list's frontier
-//! block ends at its own docid ([`PostingReader::block_end`]). Before a candidate is scored, the
-//! essential lists' frontier-block bounds plus the non-essential lists' whole bounds are summed:
-//! when they cannot beat the heap, every essential list moves past the earliest frontier block
-//! end, since no document up to it can qualify. When every essential frontier block runs to the
-//! end of its list, no remaining document can qualify. When one list is left and nothing is
-//! non-essential (from the start, for a one-term query), there is nothing to order or sum: each of
-//! its blocks is skipped whole or decoded in one go ([`PostingReader::next_block`]) and scored
-//! without a round per posting.
+//! block ends at its own docid ([`PostingReader::block_end`]). Before a round, the essential
+//! lists' frontier-block bounds plus the non-essential lists' whole bounds are summed: when they
+//! cannot beat the heap, every essential list moves past the earliest frontier block end, since
+//! no document up to it can qualify. When every essential frontier block runs to the end of its
+//! list, no remaining document can qualify. When one list is left and nothing is non-essential
+//! (from the start, for a one-term query), there is nothing to sum: each of its blocks is skipped
+//! whole or decoded in one go ([`PostingReader::next_block`]) and scored without a round per
+//! posting.
 //!
-//! A round that finds a candidate looks at every essential list's frontier, and a long query (a
-//! sentence cut into CJK bigrams, a pasted paragraph) keeps most of its lists essential, so its
-//! rounds cost per list rather than per posting. From [`WINDOW_LISTS`] essential lists on, a round
-//! instead takes a window of [`WINDOW_DOCIDS`] docids from the earliest frontier: each essential
-//! list adds its postings in the window to per-docid accumulators, one list after another, and
-//! the docids held are then probed and offered in docid order, exactly as single candidates
-//! would be (Lucene's `BooleanScorer` and `MaxScoreBulkScorer` score disjunctions in windows
-//! too). The hits are the same; only the cost per posting drops. Apart from the window's
-//! accumulators, allocated once by the first round that needs them, the loop allocates nothing.
+//! Otherwise a round scores a window of docids from the earliest essential frontier
+//! ([`window`]): each essential list adds its postings there to per-docid accumulators, one list
+//! after another, and the documents held are then probed and offered in docid order. Taking
+//! candidates one at a time instead would look at every essential frontier per candidate, and a
+//! long query (a sentence cut into CJK bigrams, a pasted paragraph) keeps most of its lists
+//! essential, so each candidate would cost per list rather than per posting. Lucene's
+//! `BooleanScorer` and `MaxScoreBulkScorer` score disjunctions in windows too. Apart from the
+//! window's accumulators, allocated by the first round that needs them, the loop allocates
+//! nothing.
 
 // Every round runs these helpers once per list and posting; left to the inliner, the driver keeps
 // some as calls and passes their `Result`s through memory.
@@ -40,14 +40,18 @@
     reason = "measured: the driver's round must inline whole"
 )]
 
+mod kept;
+mod window;
+
 use crate::block::{BLOCK_POSTINGS, posting_block};
 use crate::error::CorruptPostings;
 use crate::posting::{Posting, PostingReader};
 use crate::score::Scorer;
-use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
-use core::cmp::{Ordering, Reverse};
+use core::cmp::Ordering;
 use core::ops::ControlFlow;
+use kept::{Kept, Threshold};
+use window::Window;
 
 /// One term of a disjunctive query: its postings and the [`Scorer`] that weighs them.
 #[derive(Debug)]
@@ -277,9 +281,9 @@ pub fn topk_disjunctive_at_least<R: PostingReader, S: Scorer>(
 }
 
 /// One round over `lists` (ordered by bound, `below` their running sums): splits off the weak
-/// lists, then skips the blocks that cannot hold a qualifying document ([`skip_blocks`]), or
-/// scores one candidate ([`candidate`]), or, when many lists are essential, a window of
-/// candidates ([`Window::run`]); breaks once no remaining document can enter the heap.
+/// lists, then skips the blocks that cannot hold a qualifying document ([`skip_blocks`]) or
+/// scores a window of candidates ([`Window::run`]); breaks once no remaining document can enter
+/// the heap.
 #[inline(always)]
 fn step<R: PostingReader, S: Scorer>(
     lists: &mut [QueryList<R, S>],
@@ -307,40 +311,9 @@ fn step<R: PostingReader, S: Scorer>(
     if !can_reach(essential, probed_bound, required) {
         return skip_blocks(essential);
     }
-    if essential.len() >= WINDOW_LISTS {
-        return window
-            .get_or_insert_with(Window::new)
-            .run(probed, essential, below, kept);
-    }
-    let next = candidate(probed, essential, below, required)?;
-    if let ControlFlow::Continue(Some(hit)) = next {
-        kept.offer(hit);
-    }
-    Ok(next.map_continue(|_| ()))
-}
-
-/// The next candidate the `essential` lists propose, with what the `probed` ones add to it (`None`
-/// when it cannot reach `required`); breaks once the essential lists are consumed.
-#[inline(always)]
-fn candidate<R: PostingReader, S: Scorer>(
-    probed: &mut [QueryList<R, S>],
-    essential: &mut [QueryList<R, S>],
-    below: &[u32],
-    required: u32,
-) -> Result<ControlFlow<(), Option<Hit>>, CorruptPostings> {
-    let Some(docid) = essential.iter().filter_map(QueryList::frontier).min() else {
-        return Ok(ControlFlow::Break(()));
-    };
-    let mut score = 0u32;
-    for list in essential.iter_mut() {
-        if list.frontier() == Some(docid) {
-            score = score.saturating_add(list.take()?);
-        }
-    }
-    let score = probe(probed, below, docid, score, required)?;
-    Ok(ControlFlow::Continue(
-        score.map(|score| Hit { score, docid }),
-    ))
+    window
+        .get_or_insert_with(Window::new)
+        .run(probed, essential, below, kept)
 }
 
 /// Moves every list of `essential` past the earliest frontier block end; breaks when every
@@ -406,179 +379,6 @@ fn can_reach<R: PostingReader, S: Scorer>(
     total >= required
 }
 
-/// Essential lists from which a round scores a window of docids at once instead of one candidate.
-/// Measured with `concorde-eval` on BEIR, MIRACL and MLDR sets: windows win from two essential
-/// lists on (and by more the more there are); one list is drained block by block instead.
-const WINDOW_LISTS: usize = 2;
-
-/// Docids a window spans; a multiple of 64. 1024 to 16384 measured alike; 4096 keeps the
-/// accumulators at 16 KiB.
-const WINDOW_DOCIDS: u32 = 4096;
-
-/// Accumulators for one window of docids, reused for every window of a query.
-#[derive(Debug)]
-struct Window {
-    /// The essential contributions summed so far, by docid offset in the window.
-    scores: Vec<u32>,
-    /// One bit per docid offset that some essential list holds.
-    seen: Vec<u64>,
-    /// Docids the next window spans: doubling from 64 up to [`WINDOW_DOCIDS`].
-    span: u32,
-}
-
-impl Window {
-    fn new() -> Self {
-        let docids = usize::try_from(WINDOW_DOCIDS).unwrap_or(usize::MAX);
-        Self {
-            scores: alloc::vec![0; docids],
-            seen: alloc::vec![0; docids.div_ceil(64)],
-            span: 64,
-        }
-    }
-
-    /// Scores every docid the `essential` lists hold in the window that starts at their earliest
-    /// frontier, list by list, then completes each in docid order with what the `probed` lists
-    /// hold for it ([`probe`]) and offers it; breaks once no remaining document can enter the
-    /// heap.
-    ///
-    /// The essential lists, the candidates and the heap's requirement are those
-    /// [`candidate`] would see one docid at a time: the requirement at the window's start can
-    /// only have marked fewer lists non-essential, never more. What changes is the cost: a round
-    /// costs per posting, not per essential list, where a candidate round looks at every
-    /// essential frontier.
-    #[inline(always)]
-    fn run<R: PostingReader, S: Scorer>(
-        &mut self,
-        probed: &mut [QueryList<R, S>],
-        essential: &mut [QueryList<R, S>],
-        below: &[u32],
-        kept: &mut Kept,
-    ) -> Result<ControlFlow<()>, CorruptPostings> {
-        let Some(start) = essential.iter().filter_map(QueryList::frontier).min() else {
-            return Ok(ControlFlow::Break(()));
-        };
-        let Threshold::Required(required) = kept.threshold() else {
-            return Ok(ControlFlow::Break(()));
-        };
-        let end = start.saturating_add(self.span.saturating_sub(1));
-        // The first windows are short so the heap fills, and the lists it leaves out stop being
-        // essential, before a whole window of a frequent list is decoded.
-        self.span = self.span.saturating_mul(2).min(WINDOW_DOCIDS);
-        // What the lists can add to a docid of the window: the probed ones and the essential
-        // ones holding postings in it.
-        let probed_bound = below.get(probed.len()).copied().unwrap_or(u32::MAX);
-        let all = essential
-            .iter()
-            .filter(|list| list.frontier().is_some_and(|docid| docid <= end))
-            .fold(probed_bound, |sum, list| {
-                sum.saturating_add(list.list_bound())
-            });
-        for list in essential.iter_mut() {
-            let others = all.saturating_sub(list.list_bound());
-            self.gather(list, start, end, required.saturating_sub(others))?;
-        }
-        self.drain(|offset, score| {
-            let Threshold::Required(required) = kept.threshold() else {
-                return Ok(ControlFlow::Break(()));
-            };
-            let docid = start.wrapping_add(offset);
-            if let Some(score) = probe(probed, below, docid, score, required)? {
-                kept.offer(Hit { score, docid });
-            }
-            Ok(ControlFlow::Continue(()))
-        })
-    }
-
-    /// Adds the postings `list` holds from `start` through `end` to the window, skipping its
-    /// blocks whose bound falls short of `needed`, what the list must add to a document for it
-    /// to qualify whatever the other lists add. A document whose skipped posting is missing from
-    /// the window scores less than its true score, which was already too little to qualify.
-    #[inline(always)]
-    fn gather<R: PostingReader, S: Scorer>(
-        &mut self,
-        list: &mut QueryList<R, S>,
-        start: u32,
-        end: u32,
-        needed: u32,
-    ) -> Result<(), CorruptPostings> {
-        // Past the window, or nowhere when the window ends at the last docid; the postings
-        // there are then added, which costs only time.
-        let past = end.checked_add(1);
-        while let Some(docid) = list.frontier()
-            && docid <= end
-        {
-            if list.frontier_bound() < needed
-                && let Some(past) = past
-            {
-                let next = list.next_block().map_or(past, |next| next.min(past));
-                list.skip_to(next)?;
-                continue;
-            }
-            let score = list.take()?;
-            self.add(docid.wrapping_sub(start), score);
-        }
-        Ok(())
-    }
-
-    /// Hands each docid offset the window holds and its score to `each`, in ascending order,
-    /// until `each` breaks or fails, and leaves the window empty either way.
-    #[inline(always)]
-    fn drain(
-        &mut self,
-        mut each: impl FnMut(u32, u32) -> Result<ControlFlow<()>, CorruptPostings>,
-    ) -> Result<ControlFlow<()>, CorruptPostings> {
-        let Self { scores, seen, .. } = self;
-        let offsets = seen
-            .iter_mut()
-            .zip((0u32..).step_by(64))
-            .flat_map(|(word, base)| {
-                Bits(core::mem::take(word)).map(move |bit| base.saturating_add(bit))
-            });
-        let mut flow = Ok(ControlFlow::Continue(()));
-        for offset in offsets {
-            let score = usize::try_from(offset)
-                .ok()
-                .and_then(|at| scores.get_mut(at))
-                .map_or(0, core::mem::take);
-            if matches!(flow, Ok(ControlFlow::Continue(()))) {
-                flow = each(offset, score);
-            }
-        }
-        flow
-    }
-
-    /// Adds `score` to the docid at `offset` in the window.
-    #[inline(always)]
-    fn add(&mut self, offset: u32, score: u32) {
-        let Ok(at) = usize::try_from(offset) else {
-            return;
-        };
-        if let Some(slot) = self.scores.get_mut(at) {
-            *slot = slot.saturating_add(score);
-        }
-        if let Some(word) = self.seen.get_mut(at >> 6) {
-            *word |= 1u64.wrapping_shl(offset & 63);
-        }
-    }
-}
-
-/// The positions of a word's set bits, lowest first.
-struct Bits(u64);
-
-impl Iterator for Bits {
-    type Item = u32;
-
-    #[inline(always)]
-    fn next(&mut self) -> Option<u32> {
-        if self.0 == 0 {
-            return None;
-        }
-        let bit = self.0.trailing_zeros();
-        self.0 &= self.0.wrapping_sub(1);
-        Some(bit)
-    }
-}
-
 /// Finishes the query on the one list left: no frontiers to order or sum, so each block is either
 /// skipped whole or scored posting by posting, with the frontier read once per block.
 #[inline(always)]
@@ -607,92 +407,4 @@ fn drain<R: PostingReader, S: Scorer>(
         list.skip_to(next)?;
     }
     Ok(())
-}
-
-/// What a candidate must score to enter the heap.
-#[derive(Clone, Copy, Debug)]
-enum Threshold {
-    /// The heap is full: a candidate must score at least this.
-    Required(u32),
-    /// The worst kept hit scores `u32::MAX`: nothing can beat it.
-    Unbeatable,
-}
-
-/// The best hits so far: a bounded heap whose top is the worst kept hit.
-#[derive(Debug)]
-struct Kept {
-    heap: BinaryHeap<Reverse<Hit>>,
-    k: usize,
-    /// What a hit must score to be kept at all.
-    floor: u32,
-}
-
-impl Kept {
-    /// Room for the `k` best hits scoring at least `floor`, with `capacity` reserved.
-    fn new(capacity: usize, k: usize, floor: u32) -> Self {
-        Self {
-            heap: BinaryHeap::with_capacity(capacity),
-            k,
-            floor,
-        }
-    }
-
-    /// The kept hits, best first.
-    fn into_hits(self) -> Vec<Hit> {
-        let mut hits: Vec<Hit> = self.heap.into_iter().map(|Reverse(hit)| hit).collect();
-        hits.sort_unstable_by_key(|&hit| Reverse(hit));
-        hits
-    }
-
-    /// What a candidate must score to be kept. Every kept hit scores at least the floor, so a
-    /// full heap's requirement is already above it.
-    #[inline(always)]
-    fn threshold(&self) -> Threshold {
-        match self.heap.peek() {
-            // Candidates arrive in docid order, so a tie with the worst hit loses: a candidate
-            // must score strictly more.
-            Some(Reverse(worst)) if self.heap.len() >= self.k => worst
-                .score
-                .checked_add(1)
-                .map_or(Threshold::Unbeatable, Threshold::Required),
-            // Room in the heap: anything reaching the floor enters (a floor of 0 admits
-            // everything).
-            Some(_) | None => Threshold::Required(self.floor),
-        }
-    }
-
-    /// Keeps `hit` when it reaches the floor and the heap has room or it beats the worst kept
-    /// hit.
-    #[inline(always)]
-    fn offer(&mut self, hit: Hit) {
-        if hit.score >= self.floor {
-            self.admit(hit);
-        }
-    }
-
-    /// Keeps `hit` when it scores at least `required`, the heap's requirement, and then raises
-    /// `required` to the heap's new one.
-    #[inline(always)]
-    fn admit_above(&mut self, required: &mut u32, hit: Hit) {
-        if hit.score < *required {
-            return;
-        }
-        self.admit(hit);
-        *required = match self.threshold() {
-            Threshold::Required(required) => required,
-            Threshold::Unbeatable => u32::MAX,
-        };
-    }
-
-    /// Keeps `hit` when the heap has room or it beats the worst kept hit.
-    #[inline(always)]
-    fn admit(&mut self, hit: Hit) {
-        if self.heap.len() < self.k {
-            self.heap.push(Reverse(hit));
-        } else if let Some(mut worst) = self.heap.peek_mut()
-            && hit > worst.0
-        {
-            *worst = Reverse(hit);
-        }
-    }
 }
