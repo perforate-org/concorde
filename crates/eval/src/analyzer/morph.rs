@@ -5,6 +5,7 @@ use crate::error::EvalError;
 use morph_dict::{ByteImage, DictionaryProfile, Emission, HeapImage, container, normalize};
 use std::path::Path;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Whether a [`MorphAnalyzer`] also emits the CJK bigrams of [`super::SimpleAnalyzer`].
 ///
@@ -112,6 +113,20 @@ pub(super) fn open_dictionary(
         container::build(&images).map_err(dictionary)?,
     ));
     morph_dict::Analyzer::open(&image, profile).map_err(dictionary)
+}
+
+/// The grapheme bigrams of `word` (a lone cluster stays a unigram) behind [`BIGRAM_FIELD`],
+/// terms of their own as in Gleaph's Japanese layer.
+pub(super) fn push_bigram_field(word: &str, out: &mut Vec<String>) {
+    let clusters: Vec<&str> = word.graphemes(true).collect();
+    match clusters.as_slice() {
+        [] => {}
+        [only] => out.push(format!("{BIGRAM_FIELD}{only}")),
+        many => out.extend(
+            many.windows(2)
+                .map(|pair| format!("{BIGRAM_FIELD}{}", pair.concat())),
+        ),
+    }
 }
 
 pub(super) fn dictionary(error: impl core::fmt::Display) -> EvalError {

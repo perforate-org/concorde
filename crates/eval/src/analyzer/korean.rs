@@ -1,13 +1,13 @@
 //! Korean morphological analysis over mecab-ko-dic, for the Hangul words of a
 //! [`super::WordAnalyzer`].
 
-use super::morph::{BIGRAM_FIELD, dictionary, open_dictionary};
+use super::morph::{dictionary, open_dictionary, push_bigram_field};
 use crate::error::EvalError;
 use morph_dict::DictionaryProfile;
 use std::path::Path;
-use unicode_segmentation::UnicodeSegmentation;
 
-/// Whether syllable bigrams follow a Hangul word's morphemes.
+/// Whether grapheme bigrams follow a word's morphemes (a Hangul word's syllables, a Thai run's
+/// clusters).
 ///
 /// Measured on MIRACL-ko and MLDR-ko, bigrams beside the morphemes trade short-document
 /// precision for long-document recall (MIRACL-ko −0.035 nDCG@10, MLDR-ko +0.011) at twice the
@@ -52,17 +52,7 @@ impl KoreanDictionary {
         out.extend(self.analyzer.analyze(word).map_err(dictionary)?);
         match bigrams {
             SyllableBigrams::Without => {}
-            SyllableBigrams::With => {
-                let syllables: Vec<&str> = word.graphemes(true).collect();
-                match syllables.as_slice() {
-                    [] => {}
-                    [only] => out.push(format!("{BIGRAM_FIELD}{only}")),
-                    many => out.extend(
-                        many.windows(2)
-                            .map(|pair| format!("{BIGRAM_FIELD}{}", pair.concat())),
-                    ),
-                }
-            }
+            SyllableBigrams::With => push_bigram_field(word, out),
         }
         Ok(())
     }

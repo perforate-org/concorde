@@ -3,6 +3,7 @@
 //! spaces.
 
 use super::korean::{KoreanDictionary, SyllableBigrams};
+use super::thai::ThaiDictionary;
 use super::{Analyzer, Class, cjk_units, class};
 use crate::error::EvalError;
 use std::collections::HashSet;
@@ -57,7 +58,7 @@ impl Language {
         })
     }
 
-    /// The language's Snowball stop list, as NLTK and PostgreSQL ship it (empty when there is
+    /// The language's Snowball stop list, as NLTK and `PostgreSQL` ship it (empty when there is
     /// none). Gleaph drops the same lists.
     fn stop_words(&self) -> &'static [&'static str] {
         stop_words::lookup(&self.code).unwrap_or_default()
@@ -124,6 +125,17 @@ pub enum Hangul {
     Dictionary(SyllableBigrams),
 }
 
+/// How Thai runs are cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Thai {
+    /// Grapheme-cluster bigrams, like Lao, Khmer and Myanmar.
+    Bigrams,
+    /// The words of morph-dict's Thai dictionary, optionally followed by the grapheme bigrams
+    /// (the analyzer needs [`WordAnalyzer::with_thai`]).
+    Dictionary(SyllableBigrams),
+}
+
 /// A [`WordAnalyzer`]'s configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -133,6 +145,7 @@ pub struct WordOptions {
     diacritics: Diacritics,
     stop_words: StopWords,
     hangul: Hangul,
+    thai: Thai,
 }
 
 impl WordOptions {
@@ -145,6 +158,7 @@ impl WordOptions {
             diacritics: Diacritics::Keep,
             stop_words: StopWords::Keep,
             hangul: Hangul::Words,
+            thai: Thai::Bigrams,
         }
     }
 
@@ -184,6 +198,18 @@ impl WordOptions {
         self.hangul
     }
 
+    /// With `thai`.
+    #[must_use]
+    pub const fn with_thai(self, thai: Thai) -> Self {
+        Self { thai, ..self }
+    }
+
+    /// How Thai runs are cut.
+    #[must_use]
+    pub const fn thai(self) -> Thai {
+        self.thai
+    }
+
     /// The modifiers of the analyzer's name, `+snowball+surface` say.
     fn suffix(self) -> String {
         let stemming = match self.stemming {
@@ -211,7 +237,12 @@ impl WordOptions {
             Hangul::Dictionary(SyllableBigrams::Without) => "+kodic",
             Hangul::Dictionary(SyllableBigrams::With) => "+kodic+bigram",
         };
-        [fold, stemming[0], stemming[1], stop, hangul].concat()
+        let thai = match self.thai {
+            Thai::Bigrams => "",
+            Thai::Dictionary(SyllableBigrams::Without) => "+thdic",
+            Thai::Dictionary(SyllableBigrams::With) => "+thdic+bigram",
+        };
+        [fold, stemming[0], stemming[1], stop, hangul, thai].concat()
     }
 }
 
@@ -229,6 +260,7 @@ pub struct WordAnalyzer {
     stemmer: Option<rust_stemmers::Stemmer>,
     stops: HashSet<&'static str>,
     korean: Option<KoreanDictionary>,
+    thai: Option<ThaiDictionary>,
 }
 
 impl core::fmt::Debug for WordAnalyzer {
@@ -258,6 +290,7 @@ impl WordAnalyzer {
             stemmer,
             stops,
             korean: None,
+            thai: None,
         }
     }
 
@@ -267,6 +300,33 @@ impl WordAnalyzer {
         Self {
             korean: Some(korean),
             ..self
+        }
+    }
+
+    /// The same analyzer with the Thai dictionary [`Thai::Dictionary`] reads.
+    #[must_use]
+    pub fn with_thai(self, thai: ThaiDictionary) -> Self {
+        Self {
+            thai: Some(thai),
+            ..self
+        }
+    }
+
+    /// The units of an unspaced run: a Thai run through the dictionary when
+    /// [`Thai::Dictionary`] asks for it, every other run grapheme bigrams.
+    fn push_unspaced(&self, run: &str, out: &mut Vec<String>) -> Result<(), EvalError> {
+        match self.options.thai {
+            Thai::Dictionary(bigrams) if run.chars().all(is_thai) => self
+                .thai
+                .as_ref()
+                .ok_or_else(|| {
+                    EvalError::Engine("Thai::Dictionary needs a Thai dictionary".to_owned())
+                })?
+                .push_units(bigrams, run, out),
+            Thai::Bigrams | Thai::Dictionary(_) => {
+                out.extend(grapheme_bigrams(run));
+                Ok(())
+            }
         }
     }
 
@@ -339,7 +399,7 @@ impl Analyzer for WordAnalyzer {
         for (cut, chunk) in chunks(&normalized) {
             match cut {
                 Cut::Cjk => out.extend(cjk_units(chunk)),
-                Cut::Unspaced => out.extend(grapheme_bigrams(chunk)),
+                Cut::Unspaced => self.push_unspaced(chunk, &mut out)?,
                 Cut::Spaced => chunk
                     .unicode_words()
                     .try_for_each(|word| self.push_word(word, &mut out))?,
@@ -400,6 +460,11 @@ fn chunks(text: &str) -> Vec<(Cut, &str)> {
 /// Thai, Lao, Myanmar and Khmer: scripts written without spaces between words.
 const fn is_unspaced(c: char) -> bool {
     matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}')
+}
+
+/// The Thai block.
+const fn is_thai(c: char) -> bool {
+    matches!(c, '\u{0E00}'..='\u{0E7F}')
 }
 
 /// Hangul syllables and jamo.

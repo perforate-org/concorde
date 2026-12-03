@@ -63,7 +63,8 @@ mod scoring;
 
 pub use analyzer::{
     Analyzer, CjkBigrams, Diacritics, Forms, Hangul, KoreanDictionary, Language, MorphAnalyzer,
-    SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, WordAnalyzer, WordOptions,
+    SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, Thai, ThaiDictionary, WordAnalyzer,
+    WordOptions,
 };
 pub use dataset::{Dataset, Document, JudgedQuery};
 pub use error::EvalError;

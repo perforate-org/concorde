@@ -22,7 +22,9 @@
 //!   diacritics, `+stop` the language's Snowball stop list, `+hangul` cuts Hangul into syllable bigrams.
 //!   `+kodic` analyzes Hangul words with the compiled mecab-ko-dic in `--kodic DIR`
 //!   (`MORPH_DICT_KODIC` when the flag is absent) under Gleaph's Korean profile; `+kodic+bigram`
-//!   adds the syllable bigrams as terms of their own.
+//!   adds the syllable bigrams as terms of their own. `+thdic` segments Thai runs with
+//!   morph-dict's Thai dictionary in `--thdic DIR` (`MORPH_DICT_THAI` when the flag is absent);
+//!   `+thdic+bigram` adds the grapheme bigrams as terms of their own.
 //!   The language is the suffix of the dataset directory's name (`mldr-de`, `miracl-sw`),
 //!   English otherwise; `--language` overrides it.
 //!
@@ -36,13 +38,13 @@
 use concorde_eval::{
     Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Emission, EvalError, Forms,
     Hangul, KoreanDictionary, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig,
-    SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, TfSum, WordAnalyzer, WordOptions,
-    evaluate,
+    SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, TfSum, Thai, ThaiDictionary,
+    WordAnalyzer, WordOptions, evaluate,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--language CODE] [--passes N] [--json PATH] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--language CODE] [--passes N] [--json PATH] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +69,7 @@ struct Args {
     analyzers: Vec<AnalyzerChoice>,
     ipadic: Option<PathBuf>,
     kodic: Option<PathBuf>,
+    thdic: Option<PathBuf>,
     language: Option<String>,
     k1: f64,
     b: f64,
@@ -87,6 +90,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         analyzers: vec![AnalyzerChoice::Simple],
         ipadic: std::env::var_os("MORPH_DICT_IPADIC").map(PathBuf::from),
         kodic: std::env::var_os("MORPH_DICT_KODIC").map(PathBuf::from),
+        thdic: std::env::var_os("MORPH_DICT_THAI").map(PathBuf::from),
         language: None,
         k1: defaults.k1(),
         b: defaults.b(),
@@ -102,6 +106,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--analyzer" => args.analyzers = analyzers(&value()?)?,
             "--ipadic" => args.ipadic = Some(PathBuf::from(value()?)),
             "--kodic" => args.kodic = Some(PathBuf::from(value()?)),
+            "--thdic" => args.thdic = Some(PathBuf::from(value()?)),
             "--language" => args.language = Some(value()?),
             "--k1" => args.k1 = number(&value()?)?,
             "--b" => args.b = number(&value()?)?,
@@ -157,10 +162,11 @@ fn analyzers(list: &str) -> Result<Vec<AnalyzerChoice>, String> {
         .collect()
 }
 
-/// `words` modifiers: `+fold`, `+snowball` with `+dual` or `+surface`, `+stop`, and `+hangul`
-/// or `+kodic` with `+bigram`.
+/// `words` modifiers: `+fold`, `+snowball` with `+dual` or `+surface`, `+stop`, `+hangul` or
+/// `+kodic`, and `+thdic`; a `+bigram` adds bigrams to the dictionary named just before it.
 fn words(rest: &str) -> Result<WordOptions, String> {
     let mut options = WordOptions::plain();
+    let mut previous = None;
     for modifier in rest.split('+').filter(|m| !m.is_empty()) {
         options = match modifier {
             "fold" => options.with_diacritics(Diacritics::Fold),
@@ -170,11 +176,16 @@ fn words(rest: &str) -> Result<WordOptions, String> {
             "stop" => options.with_stop_words(StopWords::Drop),
             "hangul" => options.with_hangul(Hangul::Bigrams),
             "kodic" => options.with_hangul(Hangul::Dictionary(SyllableBigrams::Without)),
-            "bigram" if options.hangul() == Hangul::Dictionary(SyllableBigrams::Without) => {
+            "thdic" => options.with_thai(Thai::Dictionary(SyllableBigrams::Without)),
+            "bigram" if previous == Some("thdic") => {
+                options.with_thai(Thai::Dictionary(SyllableBigrams::With))
+            }
+            "bigram" if previous == Some("kodic") => {
                 options.with_hangul(Hangul::Dictionary(SyllableBigrams::With))
             }
             other => return Err(format!("unknown words modifier {other:?}")),
         };
+        previous = Some(modifier);
     }
     Ok(options)
 }
@@ -197,6 +208,7 @@ fn number<T: core::str::FromStr>(text: &str) -> Result<T, String> {
 struct Dictionaries<'a> {
     ipadic: Option<&'a Path>,
     kodic: Option<KoreanDictionary>,
+    thdic: Option<ThaiDictionary>,
 }
 
 impl<'a> Dictionaries<'a> {
@@ -212,9 +224,21 @@ impl<'a> Dictionaries<'a> {
         } else {
             None
         };
+        let needs_thdic = args.analyzers.iter().any(|choice| {
+            matches!(choice, AnalyzerChoice::Words(options) if matches!(options.thai(), Thai::Dictionary(_)))
+        });
+        let thdic = if needs_thdic {
+            let dir = args.thdic.as_deref().ok_or_else(|| {
+                EvalError::Engine("+thdic needs --thdic DIR or MORPH_DICT_THAI".to_owned())
+            })?;
+            Some(ThaiDictionary::open(dir)?)
+        } else {
+            None
+        };
         Ok(Self {
             ipadic: args.ipadic.as_deref(),
             kodic,
+            thdic,
         })
     }
 }
@@ -229,8 +253,12 @@ fn open(
         AnalyzerChoice::Simple => Box::new(SimpleAnalyzer::new()),
         AnalyzerChoice::Words(options) => {
             let analyzer = WordAnalyzer::new(Language::new(language), options);
-            Box::new(match &dictionaries.kodic {
+            let analyzer = match &dictionaries.kodic {
                 Some(kodic) => analyzer.with_korean(kodic.clone()),
+                None => analyzer,
+            };
+            Box::new(match &dictionaries.thdic {
+                Some(thdic) => analyzer.with_thai(thdic.clone()),
                 None => analyzer,
             })
         }
@@ -315,6 +343,7 @@ mod tests {
     const NONE: Dictionaries<'static> = Dictionaries {
         ipadic: None,
         kodic: None,
+        thdic: None,
     };
 
     #[test]
@@ -363,6 +392,15 @@ mod tests {
             korean.as_slice(),
             [AnalyzerChoice::Words(options)] if matches!(options.hangul(), Hangul::Dictionary(_))
         ));
+        let thai = analyzers("words+thdic+bigram,words+thdic").unwrap();
+        assert!(matches!(
+            thai.as_slice(),
+            [AnalyzerChoice::Words(with), AnalyzerChoice::Words(without)]
+                if with.thai() == Thai::Dictionary(SyllableBigrams::With)
+                    && without.thai() == Thai::Dictionary(SyllableBigrams::Without)
+                    && with.hangul() == Hangul::Words
+        ));
+        assert!(analyzers("words+hangul+bigram").is_err());
         assert_eq!(language_of(Path::new("data/mldr-de")), "de");
         assert_eq!(language_of(Path::new("data/scifact")), "en");
     }

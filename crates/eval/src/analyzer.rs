@@ -2,12 +2,14 @@
 
 mod korean;
 mod morph;
+mod thai;
 mod words;
 
 pub use korean::{KoreanDictionary, SyllableBigrams};
 pub use morph::{CjkBigrams, MorphAnalyzer};
+pub use thai::ThaiDictionary;
 pub use words::{
-    Diacritics, Forms, Hangul, Language, Stemming, StopWords, WordAnalyzer, WordOptions,
+    Diacritics, Forms, Hangul, Language, Stemming, StopWords, Thai, WordAnalyzer, WordOptions,
 };
 
 use crate::error::EvalError;
