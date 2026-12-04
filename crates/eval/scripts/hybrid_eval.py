@@ -139,6 +139,35 @@ def dense_run(documents, judged, model_name: str, cache: Path) -> dict[str, list
     return run
 
 
+def fused_rows(name, retriever, dense, bm25, judged, windows, weights):
+    """One row per (BM25 weight, window): RRF of the dense and BM25 runs."""
+    rows = []
+    for weight in weights:
+        label = f"rrf({retriever}, dense)" if weight == 1 else f"rrf({retriever}*{weight:g}, dense)"
+        for window in windows:
+            fused = {qid: rrf([dense.get(qid, []), bm25.get(qid, [])], window, [1.0, weight]) for qid in judged}
+            rows.append((name, label, window, *mean_quality(fused, judged)))
+    return rows
+
+
+def dataset_rows(directory: Path, bm25_runs: list[Path], args, windows, weights):
+    """Every row for one dataset: dense, then each BM25 run and its fusions."""
+    name = directory.name
+    documents, judged = load_dataset(directory, args.split)
+    dense = dense_run(documents, judged, args.model, args.cache or directory / ".embeddings")
+    rows = [(name, "dense", "-", *mean_quality(dense, judged))]
+    for path in bm25_runs:
+        bm25 = load_trec(path)
+        retriever = path.name[len(name) + 1 : -len(".trec")]
+        rows.append((name, retriever, "-", *mean_quality(bm25, judged)))
+        rows.extend(fused_rows(name, retriever, dense, bm25, judged, windows, weights))
+    return rows
+
+
+def format_row(row) -> str:
+    return "\t".join(str(round(v, 4)) if isinstance(v, float) else str(v) for v in row)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("datasets", nargs="+", type=Path)
@@ -155,29 +184,13 @@ def main() -> int:
 
     rows = []
     for directory in args.datasets:
-        name = directory.name
-        documents, judged = load_dataset(directory, args.split)
-        bm25_runs = sorted(args.trec.glob(f"{name}.*.trec"))
+        bm25_runs = sorted(args.trec.glob(f"{directory.name}.*.trec"))
         if not bm25_runs:
-            print(f"{name}: no BM25 run in {args.trec}", file=sys.stderr)
+            print(f"{directory.name}: no BM25 run in {args.trec}", file=sys.stderr)
             return 1
-        dense = dense_run(documents, judged, args.model, args.cache or directory / ".embeddings")
-        rows.append((name, "dense", "-", *mean_quality(dense, judged)))
-        for path in bm25_runs:
-            bm25 = load_trec(path)
-            retriever = path.name[len(name) + 1 : -len(".trec")]
-            rows.append((name, retriever, "-", *mean_quality(bm25, judged)))
-            for weight in weights:
-                label = f"rrf({retriever}, dense)" if weight == 1 else f"rrf({retriever}*{weight:g}, dense)"
-                for window in windows:
-                    fused = {
-                        qid: rrf([dense.get(qid, []), bm25.get(qid, [])], window, [1.0, weight])
-                        for qid in judged
-                    }
-                    rows.append((name, label, window, *mean_quality(fused, judged)))
-        for row in rows[-(1 + len(bm25_runs) * (1 + len(weights) * len(windows))) :]:
-            print("\t".join(str(round(v, 4)) if isinstance(v, float) else str(v) for v in row))
-        sys.stdout.flush()
+        found = dataset_rows(directory, bm25_runs, args, windows, weights)
+        print("\n".join(format_row(row) for row in found), flush=True)
+        rows.extend(found)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8", newline="") as out:
