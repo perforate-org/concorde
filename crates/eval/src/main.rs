@@ -4,10 +4,13 @@
 //! concorde-eval [--split test] [--scoring tf-sum,bm25,rank-bm25] [--k1 1.2] [--b 0.75]
 //!               [--analyzer simple,words+snowball,ipadic-lemma,...] [--ipadic DIR]
 //!               [--language CODE]
-//!               [--passes 1] [--json report.json] DATASET_DIR...
+//!               [--passes 1] [--json report.json] [--trec DIR] DATASET_DIR...
 //! ```
 //!
-//! Prints a Markdown report; `--json` also writes the full report as JSON. Each dataset is
+//! Prints a Markdown report; `--json` also writes the full report as JSON, and `--trec DIR`
+//! writes each run's top 100 per query as `DIR/<dataset>.<retriever>.trec` (`/` in the
+//! retriever's name becomes `_`), for fusing BM25
+//! with other runs (a dense retriever's) outside this tool. Each dataset is
 //! evaluated once per analyzer and scoring. Analyzers:
 //!
 //! - `simple` (the default): dependency-free words and CJK bigrams;
@@ -38,14 +41,14 @@
 
 use concorde_eval::{
     Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Elision, Emission, EvalError,
-    Forms, Hangul, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig,
+    Forms, Hangul, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig, RunReport,
     ScriptDictionary, SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, TfSum, Thai,
     WordAnalyzer, WordOptions, evaluate,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--language CODE] [--passes N] [--json PATH] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +79,7 @@ struct Args {
     b: f64,
     passes: u32,
     json: Option<PathBuf>,
+    trec: Option<PathBuf>,
     datasets: Vec<PathBuf>,
 }
 
@@ -97,6 +101,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         b: defaults.b(),
         passes: 1,
         json: None,
+        trec: None,
         datasets: Vec::new(),
     };
     while let Some(arg) = raw.next() {
@@ -113,6 +118,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--b" => args.b = number(&value()?)?,
             "--passes" => args.passes = number(&value()?)?,
             "--json" => args.json = Some(PathBuf::from(value()?)),
+            "--trec" => args.trec = Some(PathBuf::from(value()?)),
             "-h" | "--help" => return Err(USAGE.to_owned()),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}\n{USAGE}")),
             _ => args.datasets.push(PathBuf::from(arg)),
@@ -317,11 +323,32 @@ fn run(args: &Args) -> Result<Report, EvalError> {
         for analyzer in &analyzers {
             for scoring in &args.scorings {
                 let mut engine = engine(analyzer.as_ref(), *scoring, args)?;
-                report.push(evaluate(&dataset, engine.as_mut(), &config)?);
+                let run = evaluate(&dataset, engine.as_mut(), &config)?;
+                write_trec(args.trec.as_deref(), &dataset, &run)?;
+                report.push(run);
             }
         }
     }
     Ok(report)
+}
+
+/// Writes `run` as `dir/<dataset>.<retriever>.trec` when `--trec dir` was given.
+fn write_trec(dir: Option<&Path>, dataset: &Dataset, run: &RunReport) -> Result<(), EvalError> {
+    let Some(dir) = dir else {
+        return Ok(());
+    };
+    // Retriever names hold `/` (`concorde/words/rank-bm25(...)`), which a file name cannot.
+    let retriever = run.retriever().replace(['/', ' '], "_");
+    let path = dir.join(format!("{}.{retriever}.trec", run.dataset()));
+    let io = |source: std::io::Error| EvalError::Io {
+        path: path.clone(),
+        source,
+    };
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let file = std::fs::File::create(&path).map_err(io)?;
+    let mut out = std::io::BufWriter::new(file);
+    run.write_trec(dataset, &mut out).map_err(io)?;
+    std::io::Write::flush(&mut out).map_err(io)
 }
 
 fn main() -> ExitCode {
