@@ -139,15 +139,16 @@ def dense_run(documents, judged, model_name: str, cache: Path) -> dict[str, list
     return run
 
 
-def fused_rows(name, retriever, dense, bm25, judged, windows, weights):
-    """One row per (BM25 weight, window): RRF of the dense and BM25 runs."""
-    rows = []
+def fused_runs(dense, bm25, judged, windows, weights):
+    """(BM25 weight, window, quality) for each RRF of the dense and BM25 runs."""
     for weight in weights:
-        label = f"rrf({retriever}, dense)" if weight == 1 else f"rrf({retriever}*{weight:g}, dense)"
         for window in windows:
             fused = {qid: rrf([dense.get(qid, []), bm25.get(qid, [])], window, [1.0, weight]) for qid in judged}
-            rows.append((name, label, window, *mean_quality(fused, judged)))
-    return rows
+            yield weight, window, mean_quality(fused, judged)
+
+
+def fusion_label(retriever: str, weight: float) -> str:
+    return f"rrf({retriever}, dense)" if weight == 1 else f"rrf({retriever}*{weight:g}, dense)"
 
 
 def dataset_rows(directory: Path, bm25_runs: list[Path], args, windows, weights):
@@ -160,7 +161,10 @@ def dataset_rows(directory: Path, bm25_runs: list[Path], args, windows, weights)
         bm25 = load_trec(path)
         retriever = path.name[len(name) + 1 : -len(".trec")]
         rows.append((name, retriever, "-", *mean_quality(bm25, judged)))
-        rows.extend(fused_rows(name, retriever, dense, bm25, judged, windows, weights))
+        rows.extend(
+            (name, fusion_label(retriever, weight), window, *quality)
+            for weight, window, quality in fused_runs(dense, bm25, judged, windows, weights)
+        )
     return rows
 
 
