@@ -2,7 +2,7 @@
 """Fuse a concorde-eval BM25 run with a dense retriever by reciprocal rank fusion, and judge both.
 
     python3 hybrid_eval.py --trec RUN_DIR [--model NAME] [--windows 10,20,50,100]
-                           [--cache DIR] [--out results.tsv] DATASET_DIR...
+                           [--bm25-weights 1] [--cache DIR] [--out results.tsv] DATASET_DIR...
 
 For every dataset, RUN_DIR must hold the BM25 run `concorde-eval --trec RUN_DIR` wrote
 (`<dataset>.<retriever>.trec`; with several retrievers, each is fused in turn). The script
@@ -11,7 +11,9 @@ documents per query by cosine similarity, and reports nDCG@10, Recall@100 and MR
 
 - the BM25 run alone, the dense run alone;
 - RRF of the two with rank constant 60 over each list's top `w`, for every `w` in --windows
-  (Gleaph's hybrid SEARCH fuses each index's top `max(LIMIT, 100)`).
+  (Gleaph's hybrid SEARCH fuses each index's top `max(LIMIT, 100)`), and for every BM25 weight
+  in --bm25-weights (weighted RRF: the BM25 list's `1 / (60 + r)` is multiplied by the weight,
+  the dense list's by 1).
 
 Metrics follow concorde-eval's (pytrec_eval definitions, macro averages over the judged
 queries: those with a relevant document in the corpus), so the BM25 row reproduces its report.
@@ -87,13 +89,13 @@ def mean_quality(run: dict[str, list[str]], judged) -> tuple[float, float, float
     return tuple(sum(column) / len(rows) for column in zip(*rows))
 
 
-def rrf(lists: list[list[str]], window: int) -> list[str]:
-    """Gleaph's fusion: score by sum of 1 / (60 + rank) over each list's top `window`, ties by
-    key ascending."""
+def rrf(lists: list[list[str]], window: int, weights: list[float] | None = None) -> list[str]:
+    """Gleaph's fusion: score by sum of weight / (60 + rank) over each list's top `window`, ties
+    by key ascending."""
     scores: dict[str, float] = {}
-    for ranked in lists:
+    for ranked, weight in zip(lists, weights or [1.0] * len(lists)):
         for rank, doc in enumerate(ranked[:window], 1):
-            scores[doc] = scores.get(doc, 0.0) + 1.0 / (RRF_K + rank)
+            scores[doc] = scores.get(doc, 0.0) + weight / (RRF_K + rank)
     return [doc for doc, _ in sorted(scores.items(), key=lambda item: (-item[1], item[0]))]
 
 
@@ -143,11 +145,13 @@ def main() -> int:
     parser.add_argument("--trec", type=Path, required=True)
     parser.add_argument("--model", default="intfloat/multilingual-e5-small")
     parser.add_argument("--windows", default="10,20,50,100")
+    parser.add_argument("--bm25-weights", default="1")
     parser.add_argument("--split", default="test")
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     windows = [int(w) for w in args.windows.split(",")]
+    weights = [float(w) for w in args.bm25_weights.split(",")]
 
     rows = []
     for directory in args.datasets:
@@ -163,12 +167,15 @@ def main() -> int:
             bm25 = load_trec(path)
             retriever = path.name[len(name) + 1 : -len(".trec")]
             rows.append((name, retriever, "-", *mean_quality(bm25, judged)))
-            for window in windows:
-                fused = {
-                    qid: rrf([dense.get(qid, []), bm25.get(qid, [])], window) for qid in judged
-                }
-                rows.append((name, f"rrf({retriever}, dense)", window, *mean_quality(fused, judged)))
-        for row in rows[-(1 + len(bm25_runs) * (1 + len(windows))) :]:
+            for weight in weights:
+                label = f"rrf({retriever}, dense)" if weight == 1 else f"rrf({retriever}*{weight:g}, dense)"
+                for window in windows:
+                    fused = {
+                        qid: rrf([dense.get(qid, []), bm25.get(qid, [])], window, [1.0, weight])
+                        for qid in judged
+                    }
+                    rows.append((name, label, window, *mean_quality(fused, judged)))
+        for row in rows[-(1 + len(bm25_runs) * (1 + len(weights) * len(windows))) :]:
             print("\t".join(str(round(v, 4)) if isinstance(v, float) else str(v) for v in row))
         sys.stdout.flush()
 
