@@ -215,3 +215,26 @@ proptest! {
         prop_assert_eq!(rank.search(&query, k).unwrap(), exhaustive_rank(&documents, &query, k));
     }
 }
+
+#[test]
+fn a_run_writes_its_ranking_as_trec_lines() {
+    let dataset = Dataset::load_beir(mini(), "test").unwrap();
+    let mut engine = ConcordeIndex::new(SimpleAnalyzer::new(), Bm25::default());
+    let run = evaluate(&dataset, &mut engine, &RunConfig::default()).unwrap();
+    let mut out = Vec::new();
+    run.write_trec(&dataset, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let first: Vec<&str> = text.lines().next().unwrap().split(' ').collect();
+    assert_eq!(first[0], "q1");
+    assert_eq!(first[1], "Q0");
+    assert_eq!(first[2], "en-rust", "the best q1 document comes first");
+    assert_eq!(&first[3..5], ["1", "100"]);
+    assert_eq!(first[5], run.retriever().replace(' ', "_"));
+    // Ranks restart at 1 for every query, and every query that ranked anything is present.
+    let firsts: Vec<&str> = text
+        .lines()
+        .filter(|line| line.split(' ').nth(3) == Some("1"))
+        .map(|line| line.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(firsts, ["q1", "q2", "q3", "q4", "q5"]);
+}

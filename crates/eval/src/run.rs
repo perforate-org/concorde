@@ -5,6 +5,7 @@ use crate::error::EvalError;
 use crate::metrics::{DEPTH, Quality, real};
 use crate::retriever::{Footprint, Retriever};
 use serde::Serialize;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 /// How a run times queries.
@@ -114,6 +115,9 @@ pub struct RunReport {
     build_ms: f64,
     latency: Latency,
     footprint: Footprint,
+    /// Each judged query's ranked document ordinals, best first, in query order (first pass).
+    #[serde(skip)]
+    rankings: Vec<Vec<u32>>,
 }
 
 impl RunReport {
@@ -176,6 +180,37 @@ impl RunReport {
     pub const fn footprint(&self) -> Footprint {
         self.footprint
     }
+
+    /// Writes the run in TREC format (`qid Q0 docid rank score tag`, one line per ranked
+    /// document), for fusing with other runs outside this tool. Only ranks are known, so the
+    /// score falls with the rank.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `out` returns.
+    pub fn write_trec(&self, dataset: &Dataset, out: &mut dyn Write) -> std::io::Result<()> {
+        let tag = self.retriever.replace(char::is_whitespace, "_");
+        let documents = dataset.documents();
+        let lines = dataset
+            .queries()
+            .iter()
+            .zip(&self.rankings)
+            .flat_map(|(query, ranked)| {
+                ranked
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, ordinal)| {
+                        let document = documents.get(usize::try_from(*ordinal).ok()?)?;
+                        Some((query.id(), document.id(), index))
+                    })
+            });
+        for (query, document, index) in lines {
+            let rank = index.saturating_add(1);
+            let score = DEPTH.saturating_sub(index);
+            writeln!(out, "{query} Q0 {document} {rank} {score} {tag}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Indexes `dataset` with `retriever`, asks every judged query for the top 100, and reports
@@ -194,6 +229,7 @@ pub fn evaluate(
     let build = start.elapsed();
 
     let mut per_query = Vec::with_capacity(dataset.queries().len());
+    let mut rankings = Vec::with_capacity(dataset.queries().len());
     let mut samples = Vec::new();
     for pass in 0..config.passes() {
         for query in dataset.queries() {
@@ -202,6 +238,7 @@ pub fn evaluate(
             samples.push(start.elapsed());
             if pass == 0 {
                 per_query.push(Quality::of_query(&ranked, query.relevant()));
+                rankings.push(ranked);
             }
         }
     }
@@ -227,6 +264,7 @@ pub fn evaluate(
         build_ms: build.as_secs_f64() * 1e3,
         latency: Latency::of(samples),
         footprint: retriever.footprint(),
+        rankings,
     })
 }
 
