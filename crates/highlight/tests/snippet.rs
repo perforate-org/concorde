@@ -98,7 +98,7 @@ fn nothing_matched_gives_the_start() {
     let text = "alpha beta gamma delta epsilon";
     let snippet = snippet(text, &[], Length::new(12));
     assert_eq!(snippet.text(), "alpha beta…");
-    assert!(snippet.highlights().is_empty());
+    assert_eq!(snippet.highlights(), Vec::<core::ops::Range<u32>>::new());
     assert_eq!(super_short(), "");
 }
 
