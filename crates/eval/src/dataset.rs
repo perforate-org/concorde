@@ -399,41 +399,40 @@ fn typo(letters: &[char], seed: u64) -> String {
     };
     let (at, other) = (pick(8), pick(24));
     let mut out: Vec<char> = letters.to_vec();
-    let deleted = |mut out: Vec<char>| {
-        if at < out.len() {
-            let _ = out.remove(at);
-        }
-        out
+    let changed = match seed % 4 {
+        0 => false,
+        1 => letters.get(other).is_some_and(|&letter| {
+            out.insert(at, letter);
+            true
+        }),
+        2 => substitute(&mut out, at, letters.get(other).copied()),
+        _ => swap_neighbours(&mut out, at.min(len.saturating_sub(2))),
     };
-    let out = match seed % 4 {
-        0 => deleted(out),
-        1 => {
-            if let Some(&letter) = letters.get(other) {
-                out.insert(at, letter);
-            }
-            out
-        }
-        2 => match (letters.get(at), letters.get(other)) {
-            (Some(here), Some(there)) if here != there => {
-                if let Some(slot) = out.get_mut(at) {
-                    *slot = *there;
-                }
-                out
-            }
-            _ => deleted(out),
-        },
-        _ => {
-            let first = at.min(len.saturating_sub(2));
-            let second = first.saturating_add(1);
-            if letters.get(first) == letters.get(second) {
-                deleted(out)
-            } else {
-                out.swap(first, second);
-                out
-            }
-        }
-    };
+    if !changed && at < out.len() {
+        let _ = out.remove(at);
+    }
     out.into_iter().collect()
+}
+
+/// Puts `by` at `at` when it is a different letter; whether it did.
+fn substitute(letters: &mut [char], at: usize, by: Option<char>) -> bool {
+    match (letters.get_mut(at), by) {
+        (Some(here), Some(there)) if *here != there => {
+            *here = there;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Swaps the letters at `first` and the one after when they differ; whether it did.
+fn swap_neighbours(letters: &mut [char], first: usize) -> bool {
+    let second = first.saturating_add(1);
+    let differ = matches!((letters.get(first), letters.get(second)), (Some(a), Some(b)) if a != b);
+    if differ {
+        letters.swap(first, second);
+    }
+    differ
 }
 
 /// Whether `c` is a letter of a script that separates words with spaces.

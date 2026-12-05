@@ -30,7 +30,7 @@ use crate::source::Source;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use concorde_rank::Bm25;
+use concorde_rank::{Bm25, TermWeight};
 use core::cmp::Reverse;
 use core::num::NonZeroU16;
 
@@ -237,29 +237,13 @@ pub(super) fn resolve<'s, S: Source>(
         views.iter().map(|_| Vec::new()).collect();
     let mut weights = Vec::new();
     for word in query.words.iter().map(Owned::word) {
-        let terms = match word {
-            Word::Exact(term) => exact(views, field, term)?,
-            Word::Prefix(prefix) => expand(views, field, prefix, || PrefixWalk::new(prefix))?,
-            Word::Fuzzy(fuzzy) => nearest(views, field, fuzzy)?,
-        };
-        let kept = keep(terms, query.expansions);
+        let kept = keep(candidates(views, field, word)?, query.expansions);
         let Some(df) = kept.iter().map(|term| term.df).max() else {
             continue;
         };
         let weight = bm25.weight(df);
-        let chars = match word {
-            Word::Fuzzy(fuzzy) => u32::try_from(fuzzy.word.chars().count()).unwrap_or(u32::MAX),
-            Word::Exact(_) | Word::Prefix(_) => 0,
-        };
         for term in kept {
-            let (part, whole) = ratio(term.df, df);
-            let weight = weight.scaled(part, whole);
-            let edits = u32::from(term.edits);
-            weights.push(if edits == 0 {
-                weight
-            } else {
-                weight.scaled(chars.saturating_sub(edits).max(1), chars.max(1))
-            });
+            weights.push(share(weight, &term, df, word));
             for (view, (found, lists)) in views.iter().zip(postings.iter_mut().zip(term.lists)) {
                 found.push(
                     lists
@@ -271,6 +255,36 @@ pub(super) fn resolve<'s, S: Source>(
         }
     }
     Ok((postings, weights))
+}
+
+/// The terms `word` may stand for in `field` of `views`.
+fn candidates<S: Source>(
+    views: &[View<'_, S>],
+    field: FieldId,
+    word: Word<'_>,
+) -> Result<Vec<Candidate>, CorruptSegment> {
+    match word {
+        Word::Exact(term) => exact(views, field, term),
+        Word::Prefix(prefix) => expand(views, field, prefix, || PrefixWalk::new(prefix)),
+        Word::Fuzzy(fuzzy) => nearest(views, field, fuzzy),
+    }
+}
+
+/// The part of `weight`, the weight of the most frequent of the word's terms (`df` documents),
+/// that `term` carries: its share of `df`, and for a typo also `(n − e) / n`.
+fn share(weight: TermWeight, term: &Candidate, df: u64, word: Word<'_>) -> TermWeight {
+    let (part, whole) = ratio(term.df, df);
+    let weight = weight.scaled(part, whole);
+    let edits = u32::from(term.edits);
+    let chars = match word {
+        Word::Fuzzy(fuzzy) => u32::try_from(fuzzy.word.chars().count()).unwrap_or(u32::MAX),
+        Word::Exact(_) | Word::Prefix(_) => return weight,
+    };
+    if edits == 0 {
+        weight
+    } else {
+        weight.scaled(chars.saturating_sub(edits).max(1), chars.max(1))
+    }
 }
 
 /// `part / whole` as a ratio of `u32`s, both shifted right alike until `whole` fits.
