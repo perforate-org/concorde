@@ -172,31 +172,40 @@ fn merged(marks: &[CharMark]) -> Vec<Range<u32>> {
 /// there are no marks.
 fn best_region(marks: &[CharMark], length: u32) -> Range<u32> {
     let mut best: Option<(u64, Range<u32>)> = None;
-    for (at, anchor) in marks.iter().enumerate() {
-        let mut seen: BTreeSet<u32> = BTreeSet::new();
-        let mut weight: u64 = 0;
-        let mut end = anchor.span.end;
-        for mark in marks.iter().skip(at) {
-            if mark.span.start.saturating_sub(anchor.span.start) >= length {
-                break;
-            }
-            if mark.span.end.saturating_sub(anchor.span.start) > length {
-                // Marks are sorted by start, not end: a later, shorter one may still fit.
-                continue;
-            }
-            let counted = if seen.insert(mark.part) {
-                mark.weight
-            } else {
-                mark.weight >> 2
-            };
-            weight = weight.saturating_add(u64::from(counted));
-            end = end.max(mark.span.end);
-        }
+    for at in 0..marks.len() {
+        let (weight, region) = anchored_region(marks.get(at..).unwrap_or_default(), length);
         if best.as_ref().is_none_or(|(most, _)| weight > *most) {
-            best = Some((weight, anchor.span.start..end));
+            best = Some((weight, region));
         }
     }
     best.map_or(0..0, |(_, region)| region)
+}
+
+/// The weight and characters of the marks within `length` of the first of `marks`, the anchor.
+fn anchored_region(marks: &[CharMark], length: u32) -> (u64, Range<u32>) {
+    let Some(anchor) = marks.first() else {
+        return (0, 0..0);
+    };
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut weight: u64 = 0;
+    let mut end = anchor.span.end;
+    for mark in marks {
+        if mark.span.start.saturating_sub(anchor.span.start) >= length {
+            break;
+        }
+        if mark.span.end.saturating_sub(anchor.span.start) > length {
+            // Marks are sorted by start, not end: a later, shorter one may still fit.
+            continue;
+        }
+        let counted = if seen.insert(mark.part) {
+            mark.weight
+        } else {
+            mark.weight >> 2
+        };
+        weight = weight.saturating_add(u64::from(counted));
+        end = end.max(mark.span.end);
+    }
+    (weight, anchor.span.start..end)
 }
 
 /// A text and where each of its characters starts.
