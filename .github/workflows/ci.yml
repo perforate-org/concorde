@@ -36,7 +36,7 @@ jobs:
           echo "$HOME/.qlty/bin" >> "$GITHUB_PATH"
       - run: just gate
       # The library crates are `no_std` + `alloc`: they build for a target without std.
-      - run: rustup target add thumbv7em-none-eabihf && cargo build -p concorde-index -p concorde-rank -p concorde-segment --target thumbv7em-none-eabihf
+      - run: rustup target add thumbv7em-none-eabihf && cargo build -p concorde-index -p concorde-rank -p concorde-segment -p concorde-highlight --target thumbv7em-none-eabihf
 
   kani:
     name: Kani proofs

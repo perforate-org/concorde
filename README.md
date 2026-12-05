@@ -17,7 +17,8 @@ The crate knows storage facts only. Docids and term frequencies are opaque integ
 list brings a `Scorer` from the ranking layer above, which weighs its postings and bounds each
 docid block, and contributions are summed as given. `TfScorer` is the model-free one (a weight
 plus a tf→part table); BM25, the default model, lives in
-[`concorde-rank`](crates/rank/README.md). Analyzers live elsewhere (for Japanese, see
+[`concorde-rank`](crates/rank/README.md); snippets and highlights of the matched text in
+[`concorde-highlight`](crates/highlight/README.md). Analyzers live elsewhere (for Japanese, see
 [morph-dict](https://github.com/perforate-org/morph-dict)). The crate is `no_std` + `alloc`.
 
 ## Use

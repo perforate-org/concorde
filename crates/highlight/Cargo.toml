@@ -1,0 +1,27 @@
+[package]
+name = "concorde-highlight"
+version.workspace = true
+edition.workspace = true
+description = "Snippets and highlights for full-text search: given where a query matched a text, the best window of it with the matches marked."
+repository = "https://github.com/perforate-org/concorde"
+keywords = ["highlight", "snippet", "search", "full-text", "no-std"]
+categories = ["text-processing", "no-std"]
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+readme = "README.md"
+autotests = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+expect-test = "1.5"
+proptest = "1"
+public-api = "0.52"
+rustdoc-json = "0.9"
+
+[[test]]
+name = "snippet"
+
+[[test]]
+name = "public_api"
