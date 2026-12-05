@@ -468,7 +468,7 @@ fn expansions_read_only_the_dictionary_blocks_that_may_hold_their_terms() {
     let (two, _) = ranked(Word::Fuzzy(Fuzzy::new("dcbxy", Edits::Two)), u16::MAX);
     assert_eq!(two, at("dcbxy", 2));
     let (none, _) = ranked(Word::Fuzzy(Fuzzy::new("dcbxy", Edits::One)), u16::MAX);
-    assert!(none.is_empty());
+    assert_eq!(none, Vec::<Vec<u8>>::new());
     let (prefix, _) = ranked(Word::Prefix(b"cad"), u16::MAX);
     assert_eq!(prefix.len(), 64);
     assert!(prefix.iter().all(|key| at("cad", 2).contains(key)));

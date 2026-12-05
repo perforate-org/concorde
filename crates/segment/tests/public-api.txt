@@ -102,6 +102,8 @@ pub concorde_segment::Progress::Running
 pub concorde_segment::Word::Exact(&'q [u8])
 pub concorde_segment::Word::Fuzzy(concorde_segment::Fuzzy<'q>)
 pub concorde_segment::Word::Prefix(&'q [u8])
+impl<'q> core::iter::traits::collect::FromIterator<concorde_segment::Word<'q>> for concorde_segment::WordQuery
+pub fn concorde_segment::WordQuery::from_iter<I: core::iter::traits::collect::IntoIterator<Item = concorde_segment::Word<'q>>>(I) -> Self
 pub struct concorde_segment::Analyzer
 impl concorde_segment::Analyzer
 pub const fn concorde_segment::Analyzer::new(u32, u32) -> Self
@@ -273,8 +275,10 @@ pub fn concorde_segment::View<'_, S>::clone(&self) -> Self
 impl<S> core::marker::Copy for concorde_segment::View<'_, S>
 pub struct concorde_segment::WordQuery
 impl concorde_segment::WordQuery
-pub fn concorde_segment::WordQuery::new<'q>(impl core::iter::traits::collect::IntoIterator<Item = concorde_segment::Word<'q>>) -> Self
+pub fn concorde_segment::WordQuery::new<I: core::iter::traits::collect::IntoIterator>(I) -> Self where Self: core::iter::traits::collect::FromIterator<<I as core::iter::traits::collect::IntoIterator>::Item>
 pub fn concorde_segment::WordQuery::with_expansions(self, concorde_segment::Expansions) -> Self
+impl<'q> core::iter::traits::collect::FromIterator<concorde_segment::Word<'q>> for concorde_segment::WordQuery
+pub fn concorde_segment::WordQuery::from_iter<I: core::iter::traits::collect::IntoIterator<Item = concorde_segment::Word<'q>>>(I) -> Self
 pub trait concorde_segment::Deletions
 pub fn concorde_segment::Deletions::is_deleted(&self, u32) -> bool
 pub fn concorde_segment::Deletions::live_run(&self, u32) -> core::option::Option<core::ops::range::RangeInclusive<u32>>

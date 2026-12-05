@@ -132,13 +132,22 @@ pub struct WordQuery {
     expansions: Expansions,
 }
 
-impl WordQuery {
-    /// The query of `words`; a word listed twice counts twice.
-    pub fn new<'q>(words: impl IntoIterator<Item = Word<'q>>) -> Self {
+impl<'q> FromIterator<Word<'q>> for WordQuery {
+    fn from_iter<I: IntoIterator<Item = Word<'q>>>(words: I) -> Self {
         Self {
             words: words.into_iter().map(Owned::from).collect(),
             expansions: Expansions::default(),
         }
+    }
+}
+
+impl WordQuery {
+    /// The query of `words` (any [`Word`]s); a word listed twice counts twice.
+    pub fn new<I: IntoIterator>(words: I) -> Self
+    where
+        Self: FromIterator<I::Item>,
+    {
+        words.into_iter().collect()
     }
 
     /// The same words, each expanding to at most `expansions` terms.
