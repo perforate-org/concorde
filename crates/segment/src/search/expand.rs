@@ -46,6 +46,27 @@ pub enum Word<'q> {
     Fuzzy(Fuzzy<'q>),
 }
 
+impl Word<'_> {
+    /// Whether the word asks for `term`, as a search expands it (before the cap on
+    /// [`Expansions`]): what a highlighter marks.
+    #[must_use]
+    pub fn matches(&self, term: &[u8]) -> bool {
+        match self {
+            Self::Exact(exact) => term == *exact,
+            Self::Prefix(prefix) => term.starts_with(prefix),
+            Self::Fuzzy(fuzzy) => {
+                fuzzy.bounds(term)
+                    && core::str::from_utf8(term).is_ok_and(|text| {
+                        matches!(
+                            Automaton::new(fuzzy.word, fuzzy.edits).feed(text),
+                            Reach::Within(_)
+                        )
+                    })
+            }
+        }
+    }
+}
+
 /// A word and the edits a term may be from it, counted in characters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fuzzy<'q> {
@@ -488,7 +509,37 @@ impl Collected for FuzzyWalk<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Expansions, ratio};
+    use super::{Edits, Expansions, Fuzzy, Word, ratio};
+
+    #[test]
+    fn words_match_what_they_ask_for() {
+        assert!(Word::Exact(b"data").matches(b"data"));
+        assert!(!Word::Exact(b"data").matches(b"database"));
+        assert!(Word::Prefix(b"data").matches(b"database"));
+        assert!(Word::Prefix(b"data").matches(b"data"));
+        assert!(!Word::Prefix(b"data").matches(b"dat"));
+        let fuzzy = Fuzzy::new("databse", Edits::One);
+        assert!(Word::Fuzzy(fuzzy).matches(b"database"));
+        assert!(Word::Fuzzy(fuzzy).matches(b"databse"));
+        assert!(!Word::Fuzzy(fuzzy).matches(b"datum"));
+        assert!(!Word::Fuzzy(fuzzy).matches(&[0xFF]), "not text");
+        let swap = Fuzzy::new("form", Edits::One);
+        assert!(
+            Word::Fuzzy(swap).matches(b"from"),
+            "an adjacent swap is one edit"
+        );
+        let bounded = fuzzy.from_term(b" ").before_term("\u{2E80}".as_bytes());
+        assert!(Word::Fuzzy(bounded).matches(b"database"));
+        assert!(
+            !Word::Fuzzy(bounded).matches(b"\x01database"),
+            "before the bounds"
+        );
+        let cjk = Fuzzy::new("\u{4E00}a", Edits::One).before_term("\u{2E80}".as_bytes());
+        assert!(
+            !Word::Fuzzy(cjk).matches("\u{4E00}".as_bytes()),
+            "past the bounds"
+        );
+    }
 
     #[test]
     fn expansions_default_to_ten() {

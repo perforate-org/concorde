@@ -102,6 +102,8 @@ pub concorde_segment::Progress::Running
 pub concorde_segment::Word::Exact(&'q [u8])
 pub concorde_segment::Word::Fuzzy(concorde_segment::Fuzzy<'q>)
 pub concorde_segment::Word::Prefix(&'q [u8])
+impl concorde_segment::Word<'_>
+pub fn concorde_segment::Word<'_>::matches(&self, &[u8]) -> bool
 impl<'q> core::iter::traits::collect::FromIterator<concorde_segment::Word<'q>> for concorde_segment::WordQuery
 pub fn concorde_segment::WordQuery::from_iter<I: core::iter::traits::collect::IntoIterator<Item = concorde_segment::Word<'q>>>(I) -> Self
 pub struct concorde_segment::Analyzer
