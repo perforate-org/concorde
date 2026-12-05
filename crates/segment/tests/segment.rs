@@ -411,6 +411,18 @@ fn five_letters(n: u32) -> String {
         .collect()
 }
 
+/// The keys of the documents whose body is one of `words`, in key order.
+fn wanted_among(docs: &[Doc], words: &[&str]) -> Vec<Vec<u8>> {
+    docs.iter()
+        .filter(|doc| {
+            doc.body
+                .first()
+                .is_some_and(|word| words.contains(&word.as_str()))
+        })
+        .map(|doc| doc.key.clone())
+        .collect()
+}
+
 #[test]
 fn expansions_read_only_the_dictionary_blocks_that_may_hold_their_terms() {
     // Every five-letter word over a..=h, one per document: some two hundred dictionary blocks,
@@ -476,12 +488,39 @@ fn expansions_read_only_the_dictionary_blocks_that_may_hold_their_terms() {
         Word::Fuzzy(Fuzzy::new("abcdx", Edits::One).from_term(b"abcdf")),
         u16::MAX,
     );
-    let wanted: Vec<Vec<u8>> = docs
+    assert_eq!(beyond, wanted_among(&docs, &["abcdf", "abcdg", "abcdh"]));
+    // An upper bound ends the walk, and keeps a word past it from standing for itself.
+    let (before, _) = ranked(
+        Word::Fuzzy(Fuzzy::new("abcdx", Edits::One).before_term(b"abcdg")),
+        u16::MAX,
+    );
+    assert_eq!(
+        before,
+        wanted_among(
+            &docs,
+            &["abcda", "abcdb", "abcdc", "abcdd", "abcde", "abcdf"]
+        )
+    );
+    let (shy, _) = ranked(
+        Word::Fuzzy(Fuzzy::new("hhhhh", Edits::One).before_term(b"hhhhh")),
+        u16::MAX,
+    );
+    let below: Vec<Vec<u8>> = docs
         .iter()
-        .filter(|doc| ["abcdf", "abcdg", "abcdh"].contains(&doc.body[0].as_str()))
+        .filter(|doc| {
+            doc.body
+                .first()
+                .is_some_and(|word| word.as_str() < "hhhhh" && edit_distance("hhhhh", word) == 1)
+        })
         .map(|doc| doc.key.clone())
         .collect();
-    assert_eq!(beyond, wanted);
+    assert_eq!(shy.len(), 35);
+    assert_eq!(shy, below);
+    let (itself_below, _) = ranked(
+        Word::Fuzzy(Fuzzy::new("abcda", Edits::One).before_term(b"b")),
+        u16::MAX,
+    );
+    assert_eq!(itself_below, at("abcda", 0));
     // The first tags share a block with the last body words; a walk starts in that block.
     let tags = WordQuery::new([Word::Prefix(b"t0000")]);
     let found = search_words(&views, TAGS, &tags, Bm25Params::default(), 100).unwrap();

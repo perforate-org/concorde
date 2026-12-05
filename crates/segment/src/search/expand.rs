@@ -52,6 +52,7 @@ pub struct Fuzzy<'q> {
     word: &'q str,
     edits: Edits,
     from: &'q [u8],
+    before: Option<&'q [u8]>,
 }
 
 impl<'q> Fuzzy<'q> {
@@ -62,6 +63,7 @@ impl<'q> Fuzzy<'q> {
             word,
             edits,
             from: b"",
+            before: None,
         }
     }
 
@@ -70,6 +72,24 @@ impl<'q> Fuzzy<'q> {
     #[must_use]
     pub const fn from_term(self, from: &'q [u8]) -> Self {
         Self { from, ..self }
+    }
+
+    /// Only the terms sorting before `before`. Any character may stand in for one the word
+    /// has, so a walk visits each distinct first character of the terms it covers: an
+    /// analyzer whose terms past some point are of another writing system (CJK words or
+    /// bigrams, thousands of first characters, none a typo of a word in letters) ends the
+    /// walk there.
+    #[must_use]
+    pub const fn before_term(self, before: &'q [u8]) -> Self {
+        Self {
+            before: Some(before),
+            ..self
+        }
+    }
+
+    /// Whether `term` lies within the bounds.
+    fn bounds(&self, term: &[u8]) -> bool {
+        term >= self.from && self.before.is_none_or(|before| term < before)
     }
 }
 
@@ -96,9 +116,12 @@ impl Expansions {
 }
 
 impl Default for Expansions {
-    /// Fifty, as Lucene's fuzzy query keeps.
+    /// Ten. With weights shared out by document frequency, the completions past the ten
+    /// commonest add next to nothing: on BEIR's cut-off queries ten and fifty rank alike
+    /// (nDCG@10 and recall@100 within 0.001), and on the Internet Computer a one-letter prefix
+    /// over 10,000 documents costs 15 M instructions with ten and 42 M with fifty.
     fn default() -> Self {
-        Self(NonZeroU16::MIN.saturating_add(49))
+        Self(NonZeroU16::MIN.saturating_add(9))
     }
 }
 
@@ -153,6 +176,7 @@ enum Owned {
         word: String,
         edits: Edits,
         from: Vec<u8>,
+        before: Option<Vec<u8>>,
     },
 }
 
@@ -165,6 +189,7 @@ impl From<Word<'_>> for Owned {
                 word: fuzzy.word.into(),
                 edits: fuzzy.edits,
                 from: fuzzy.from.to_vec(),
+                before: fuzzy.before.map(<[u8]>::to_vec),
             },
         }
     }
@@ -176,10 +201,16 @@ impl Owned {
         match self {
             Self::Exact(term) => Word::Exact(term),
             Self::Prefix(prefix) => Word::Prefix(prefix),
-            Self::Fuzzy { word, edits, from } => Word::Fuzzy(Fuzzy {
+            Self::Fuzzy {
+                word,
+                edits,
+                from,
+                before,
+            } => Word::Fuzzy(Fuzzy {
                 word,
                 edits: *edits,
                 from,
+                before: before.as_deref(),
             }),
         }
     }
@@ -308,7 +339,7 @@ fn nearest<S: Source>(
     field: FieldId,
     fuzzy: Fuzzy<'_>,
 ) -> Result<Vec<Candidate>, CorruptSegment> {
-    if fuzzy.word.as_bytes() >= fuzzy.from {
+    if fuzzy.bounds(fuzzy.word.as_bytes()) {
         let itself = exact(views, field, fuzzy.word.as_bytes())?;
         if itself.iter().any(|term| term.df > 0) {
             return Ok(itself);
@@ -380,22 +411,33 @@ impl Collected for PrefixWalk<'_> {
 }
 
 /// The terms within some edits of a word.
-struct FuzzyWalk {
+struct FuzzyWalk<'q> {
     automaton: Automaton,
+    /// Where the walk ends: [`Fuzzy::before_term`].
+    before: Option<&'q [u8]>,
     terms: Vec<(Vec<u8>, u8, TermLists)>,
 }
 
-impl FuzzyWalk {
-    fn new(fuzzy: Fuzzy<'_>) -> Self {
+impl<'q> FuzzyWalk<'q> {
+    fn new(fuzzy: Fuzzy<'q>) -> Self {
         Self {
             automaton: Automaton::new(fuzzy.word, fuzzy.edits),
+            before: fuzzy.before,
             terms: Vec::new(),
         }
     }
+
+    /// Whether the walk ends before `term`.
+    fn ends_before(&self, term: &[u8]) -> bool {
+        self.before.is_some_and(|before| term >= before)
+    }
 }
 
-impl TermWalk for FuzzyWalk {
+impl TermWalk for FuzzyWalk<'_> {
     fn visit(&mut self, term: &[u8], lists: TermLists) -> Step {
+        if self.ends_before(term) {
+            return Step::Stop;
+        }
         let Ok(text) = core::str::from_utf8(term) else {
             return Step::Next;
         };
@@ -406,14 +448,16 @@ impl TermWalk for FuzzyWalk {
                 return self
                     .automaton
                     .next_alive()
-                    .map_or(Step::Stop, |next| Step::Seek(next.into_bytes()));
+                    .map(String::into_bytes)
+                    .filter(|next| !self.ends_before(next))
+                    .map_or(Step::Stop, Step::Seek);
             }
         }
         Step::Next
     }
 }
 
-impl Collected for FuzzyWalk {
+impl Collected for FuzzyWalk<'_> {
     fn into_terms(self) -> Vec<(Vec<u8>, u8, TermLists)> {
         self.terms
     }
@@ -424,8 +468,8 @@ mod tests {
     use super::{Expansions, ratio};
 
     #[test]
-    fn expansions_default_to_fifty() {
-        assert_eq!(Expansions::default().get(), 50);
+    fn expansions_default_to_ten() {
+        assert_eq!(Expansions::default().get(), 10);
     }
 
     #[test]

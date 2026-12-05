@@ -163,6 +163,7 @@ pub const fn concorde_segment::Found::score(&self) -> u32
 pub const fn concorde_segment::Found::view(&self) -> usize
 pub struct concorde_segment::Fuzzy<'q>
 impl<'q> concorde_segment::Fuzzy<'q>
+pub const fn concorde_segment::Fuzzy<'q>::before_term(self, &'q [u8]) -> Self
 pub const fn concorde_segment::Fuzzy<'q>::from_term(self, &'q [u8]) -> Self
 pub const fn concorde_segment::Fuzzy<'q>::new(&'q str, concorde_segment::Edits) -> Self
 pub struct concorde_segment::Key(_)
