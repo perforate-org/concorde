@@ -154,3 +154,42 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_mark_past_the_window_end_adds_nothing() {
+    // The window ends after the sentence end, right where the `ffff` mark starts.
+    let text = "dd eeee.ffff gggg hhhh";
+    let marks = [Mark::new(0..2, 0, 100), Mark::new(8..12, 1, 1)];
+    let snippet = snippet(text, &marks, Length::new(11));
+    assert_eq!(snippet.text(), "dd eeee.…");
+    assert_eq!(snippet.highlights(), [0..2]);
+}
+
+#[test]
+fn a_mark_that_ends_past_the_length_from_an_anchor_does_not_count_for_it() {
+    // From `aaa`, the heavy mark starts within 10 characters but ends past them, so the window
+    // anchors at the heavy mark instead of carrying it from the start of the text.
+    let text = "aaa bbbb ccccccccc dddd eeee";
+    let marks = [Mark::new(0..3, 0, 1), Mark::new(9..18, 1, 100)];
+    let snippet = snippet(text, &marks, Length::new(10));
+    assert_eq!(snippet.text(), "…ccccccccc…");
+    assert_eq!(snippet.highlights(), [1..10]);
+}
+
+#[test]
+fn a_mark_that_ends_at_the_length_from_an_anchor_counts_for_it() {
+    let text = "aaxxxxxxbbzzzzzz";
+    let marks = [Mark::new(0..2, 0, 1), Mark::new(8..10, 1, 5)];
+    let snippet = snippet(text, &marks, Length::new(10));
+    assert_eq!(snippet.text(), "aaxxxxxxbb…");
+    assert_eq!(snippet.highlights(), [0..2, 8..10]);
+}
+
+#[test]
+fn the_earliest_window_wins_a_tie() {
+    let text = "aaxxxxxxxxxxxxxxxxxxbbxxxxxxxxxxxxxx";
+    let marks = [Mark::new(0..2, 0, 5), Mark::new(20..22, 1, 5)];
+    let snippet = snippet(text, &marks, Length::new(6));
+    assert_eq!(snippet.text(), "aaxxxx…");
+    assert_eq!(snippet.highlights(), [0..2]);
+}
