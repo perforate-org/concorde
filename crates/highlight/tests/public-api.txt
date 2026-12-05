@@ -1,0 +1,16 @@
+pub mod concorde_highlight
+pub struct concorde_highlight::Length(_)
+impl concorde_highlight::Length
+pub const concorde_highlight::Length::DEFAULT: Self
+pub const fn concorde_highlight::Length::chars(self) -> u32
+pub const fn concorde_highlight::Length::new(u32) -> Self
+pub struct concorde_highlight::Mark
+impl concorde_highlight::Mark
+pub const fn concorde_highlight::Mark::new(core::ops::range::Range<usize>, u32, u32) -> Self
+pub struct concorde_highlight::Snippet
+impl concorde_highlight::Snippet
+pub fn concorde_highlight::Snippet::highlights(&self) -> &[core::ops::range::Range<u32>]
+pub fn concorde_highlight::Snippet::into_parts(self) -> (alloc::string::String, alloc::vec::Vec<core::ops::range::Range<u32>>)
+pub fn concorde_highlight::Snippet::text(&self) -> &str
+pub fn concorde_highlight::highlights(&str, &[concorde_highlight::Mark]) -> alloc::vec::Vec<core::ops::range::Range<u32>>
+pub fn concorde_highlight::snippet(&str, &[concorde_highlight::Mark], concorde_highlight::Length) -> concorde_highlight::Snippet

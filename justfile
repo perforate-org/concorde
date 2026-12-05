@@ -1,7 +1,7 @@
-# Gates for the workspace: `concorde-index`, `concorde-rank`, `concorde-segment` and the `concorde-eval` harness.
+# Gates for the workspace: `concorde-index`, `concorde-rank`, `concorde-segment`, `concorde-highlight` and the `concorde-eval` harness.
 
 # The library crates; proofs and mutation testing cover these, not the harness.
-libs := "-p concorde-index -p concorde-rank -p concorde-segment"
+libs := "-p concorde-index -p concorde-rank -p concorde-segment -p concorde-highlight"
 
 # Every gate; CI and pre-commit run this.
 gate: fmt clippy test doc deslop smells
