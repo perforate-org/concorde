@@ -47,8 +47,8 @@
 )]
 
 // Layers, each using only those before it: `error`; then `dataset`, `analyzer`, `metrics`;
-// then `retriever` and `scoring`; then `inverted`; then `index` and `rank`; then `run` and
-// `report`.
+// then `retriever` and `scoring`; then `inverted`; then `index` and `rank`; then `segment`;
+// then `run` and `report`.
 mod analyzer;
 mod dataset;
 mod error;
@@ -60,13 +60,14 @@ mod report;
 mod retriever;
 mod run;
 mod scoring;
+mod segment;
 
 pub use analyzer::{
     Analyzer, CjkBigrams, Diacritics, Elision, Forms, Hangul, Language, MorphAnalyzer,
     ScriptDictionary, SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, Thai, WordAnalyzer,
     WordOptions,
 };
-pub use dataset::{Dataset, Document, JudgedQuery};
+pub use dataset::{Dataset, Document, JudgedQuery, Perturbation};
 pub use error::EvalError;
 pub use index::ConcordeIndex;
 pub use metrics::Quality;
@@ -76,3 +77,4 @@ pub use report::Report;
 pub use retriever::{Footprint, Retriever};
 pub use run::{Latency, RunConfig, RunReport, evaluate};
 pub use scoring::{Bm25, CollectionStats, Scoring, TermPlan, TfSum};
+pub use segment::{Expansion, SegmentIndex};

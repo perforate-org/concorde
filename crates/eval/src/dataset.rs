@@ -1,4 +1,5 @@
-//! Judged datasets in the BEIR layout.
+//! Judged datasets in the BEIR layout, and their queries as people mistype them
+//! ([`Perturbation`]).
 //!
 //! A dataset directory holds three files, the layout BEIR, MIRACL and MLDR converters share
 //! (`scripts/fetch_datasets.py` writes it for every dataset the harness uses):
@@ -58,6 +59,12 @@ pub struct JudgedQuery {
 }
 
 impl JudgedQuery {
+    /// The query `id` asking `text`, with `relevant` as [`Self::relevant`] lists them.
+    #[must_use]
+    pub const fn new(id: String, text: String, relevant: Vec<(u32, u32)>) -> Self {
+        Self { id, text, relevant }
+    }
+
     /// The dataset's id for the query.
     #[must_use]
     pub fn id(&self) -> &str {
@@ -175,6 +182,16 @@ impl Dataset {
     pub fn queries(&self) -> &[JudgedQuery] {
         &self.queries
     }
+
+    /// The same corpus named `name`, asked `queries` instead.
+    #[must_use]
+    pub fn with_queries(&self, name: String, queries: Vec<JudgedQuery>) -> Self {
+        Self {
+            name,
+            documents: self.documents.clone(),
+            queries,
+        }
+    }
 }
 
 fn open(path: &Path) -> Result<BufReader<File>, EvalError> {
@@ -261,4 +278,217 @@ fn read_qrels(
             .push((ordinal, grade));
     }
     Ok(qrels)
+}
+
+/// How queries change before they are searched: one typo in a word, or the last word cut short
+/// as a search box sees it while the user is still typing.
+///
+/// Each change is a function of the query's id and text alone, so every run of every engine
+/// sees the same queries. Only words of four or more letters change, and only in scripts that
+/// put spaces between words: a CJK or Thai run is a phrase here, not a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Perturbation {
+    /// One edit (a deletion, an insertion, a substitution or a swap of neighbours) in one word.
+    Typo,
+    /// The last word cut to half its letters, at least three.
+    Truncate,
+}
+
+impl Perturbation {
+    /// The suffix of a perturbed dataset's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Typo => "typo",
+            Self::Truncate => "truncate",
+        }
+    }
+
+    /// `dataset` with every query changed, named `<name>+<perturbation>`.
+    #[must_use]
+    pub fn dataset(self, dataset: &Dataset) -> Dataset {
+        let queries = dataset
+            .queries()
+            .iter()
+            .map(|query| {
+                JudgedQuery::new(
+                    query.id().to_owned(),
+                    self.apply(query.id(), query.text()),
+                    query.relevant().to_vec(),
+                )
+            })
+            .collect();
+        dataset.with_queries(format!("{}+{}", dataset.name(), self.name()), queries)
+    }
+
+    /// `text`, the query `id`, as this perturbation changes it; unchanged when no word fits.
+    /// Punctuation around a word stays; a truncated query loses what followed its last word, as
+    /// a query still being typed has not reached it.
+    #[must_use]
+    pub fn apply(self, id: &str, text: &str) -> String {
+        let hash = fnv1a(id.as_bytes()) ^ fnv1a(text.as_bytes());
+        let text = match self {
+            Self::Typo => text,
+            Self::Truncate => text.trim_end_matches(|c: char| !c.is_alphanumeric()),
+        };
+        let words: Vec<&str> = text.split(' ').collect();
+        let fits = |word: &&str| {
+            let letters = core_of(word);
+            letters.chars().count() >= 4 && letters.chars().all(is_spaced_letter)
+        };
+        let fitting: Vec<usize> = (0..words.len())
+            .filter(|&at| words.get(at).is_some_and(&fits))
+            .collect();
+        let target = match self {
+            Self::Typo => usize::try_from(
+                hash.checked_rem(u64::try_from(fitting.len()).unwrap_or(1))
+                    .unwrap_or(0),
+            )
+            .ok()
+            .and_then(|pick| fitting.get(pick).copied()),
+            Self::Truncate => words
+                .len()
+                .checked_sub(1)
+                .filter(|last| fitting.contains(last)),
+        };
+        let Some(target) = target else {
+            return text.to_owned();
+        };
+        words
+            .iter()
+            .enumerate()
+            .map(|(at, word)| {
+                if at != target {
+                    return (*word).to_owned();
+                }
+                let core = core_of(word);
+                let (lead, trail) = word.split_once(core).unwrap_or_default();
+                let letters: Vec<char> = core.chars().collect();
+                let changed: String = match self {
+                    Self::Typo => typo(&letters, hash >> 16),
+                    Self::Truncate => letters
+                        .iter()
+                        .take(letters.len().div_ceil(2).max(3))
+                        .collect(),
+                };
+                format!("{lead}{changed}{trail}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// `word` without the punctuation around it.
+fn core_of(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// `letters` with one edit chosen by `seed`: a deletion, an insertion of one of its letters, a
+/// substitution by another of its letters or a swap of two different neighbours. An edit that
+/// would change nothing deletes instead.
+fn typo(letters: &[char], seed: u64) -> String {
+    let len = letters.len();
+    let pick = |shift: u32| {
+        usize::try_from(
+            (seed >> shift)
+                .checked_rem(u64::try_from(len).unwrap_or(1))
+                .unwrap_or(0),
+        )
+        .unwrap_or(0)
+    };
+    let (at, other) = (pick(8), pick(24));
+    let mut out: Vec<char> = letters.to_vec();
+    let changed = match seed % 4 {
+        0 => false,
+        1 => letters.get(other).is_some_and(|&letter| {
+            out.insert(at, letter);
+            true
+        }),
+        2 => substitute(&mut out, at, letters.get(other).copied()),
+        _ => swap_neighbours(&mut out, at.min(len.saturating_sub(2))),
+    };
+    if !changed && at < out.len() {
+        let _ = out.remove(at);
+    }
+    out.into_iter().collect()
+}
+
+/// Puts `by` at `at` when it is a different letter; whether it did.
+fn substitute(letters: &mut [char], at: usize, by: Option<char>) -> bool {
+    match (letters.get_mut(at), by) {
+        (Some(here), Some(there)) if *here != there => {
+            *here = there;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Swaps the letters at `first` and the one after when they differ; whether it did.
+fn swap_neighbours(letters: &mut [char], first: usize) -> bool {
+    let second = first.saturating_add(1);
+    let differ = matches!((letters.get(first), letters.get(second)), (Some(a), Some(b)) if a != b);
+    if differ {
+        letters.swap(first, second);
+    }
+    differ
+}
+
+/// Whether `c` is a letter of a script that separates words with spaces.
+fn is_spaced_letter(c: char) -> bool {
+    c.is_alphabetic()
+        && !matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}' | '\u{3000}'..)
+}
+
+/// 64-bit FNV-1a of `bytes`.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typo_changes_one_long_word_by_one_edit() {
+        for id in ["q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8"] {
+            let changed = Perturbation::Typo.apply(id, "the quick brown fox");
+            let words: Vec<&str> = changed.split(' ').collect();
+            assert_eq!(words.len(), 4);
+            assert_eq!(words[0], "the");
+            assert_eq!(words[3], "fox");
+            let differing = [("quick", words[1]), ("brown", words[2])]
+                .iter()
+                .filter(|(was, now)| was != now)
+                .count();
+            assert_eq!(differing, 1, "{changed}");
+            assert_eq!(Perturbation::Typo.apply(id, "the quick brown fox"), changed);
+        }
+        assert_eq!(
+            Perturbation::Typo.apply("q", "a cat 東京タワー"),
+            "a cat 東京タワー"
+        );
+    }
+
+    #[test]
+    fn truncation_cuts_the_last_word_to_half() {
+        assert_eq!(
+            Perturbation::Truncate.apply("q", "graph database"),
+            "graph data"
+        );
+        assert_eq!(
+            Perturbation::Truncate.apply("q", "what is rust"),
+            "what is rus"
+        );
+        assert_eq!(Perturbation::Truncate.apply("q", "learn go"), "learn go");
+        assert_eq!(Perturbation::Truncate.apply("q", "find links"), "find lin");
+        assert_eq!(
+            Perturbation::Truncate.apply("q", "proteins bind (in vivo)."),
+            "proteins bind (in viv"
+        );
+        assert_eq!(Perturbation::Typo.apply("q", "(x) y."), "(x) y.");
+    }
 }

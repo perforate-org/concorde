@@ -118,3 +118,18 @@ happens, so the report prices that choice in quality, latency and bytes.
 The property test in `tests/harness.rs` checks that `ConcordeIndex` and `RankIndex` return
 exactly the ranking their scoring defines (computed by brute force), so a quality difference between scorings is the
 scoring's, not pruning's.
+
+### Prefix and fuzzy words
+
+`--scoring segment` ranks with `concorde-segment`, the engine Gleaph runs, and `--expand`
+chooses what the query words ask it for: `exact` (each word itself), `fuzzy` (each word's
+nearest terms within the edits Gleaph's `word~` allows for its length) or `prefix` (the terms
+starting with the last word, as `word*`). `--perturb` rewrites the queries first: `typo` puts
+one edit into one word of four or more letters, and `truncate` cuts the last word, when it has
+four or more letters, to its first half (at least three), as a search box sees it mid-typing.
+Each perturbation reruns every scoring, so one run prices both the loss a typo costs and what
+an expansion wins back:
+
+```sh
+just eval --scoring segment --expand exact,fuzzy,prefix --perturb none,typo,truncate
+```

@@ -191,7 +191,7 @@ proptest! {
         let score = |docid, tf| term.score(Posting::new(docid, tf));
         prop_assert!(score(0, tf) <= score(0, more_tf));
         prop_assert!(score(1, tf) <= score(0, tf));
-        prop_assert!(score(0, more_tf) <= term.weight());
+        prop_assert!(score(0, more_tf) <= term.list_bound());
     }
 }
 

@@ -8,7 +8,12 @@
 //! within a segment, so that is the driver's own tie-break, extended across segments. Keys are
 //! read only for the hits returned.
 
+mod expand;
+mod fuzzy;
 mod phrase;
+
+pub use expand::{Expansions, Fuzzy, Word, WordQuery};
+pub use fuzzy::Edits;
 
 pub use phrase::{Phrase, PhraseError, PhraseQuery, search_phrase};
 
@@ -115,6 +120,25 @@ pub fn search<S: Source>(
     params: Bm25Params,
     k: usize,
 ) -> Result<Vec<Found>, CorruptSegment> {
+    let query = WordQuery::new(terms.iter().map(|&term| Word::Exact(term)));
+    search_words(views, field, &query, params, k)
+}
+
+/// The `k` live documents of `views` that score best for the words of `query` in `field` with
+/// BM25, best first (score descending, then key ascending).
+///
+/// A prefix or fuzzy word stands for the terms it expands to, as [`Word`] says.
+///
+/// # Errors
+///
+/// [`CorruptSegment`] when a dictionary block, posting list or key block it reads is damaged.
+pub fn search_words<S: Source>(
+    views: &[View<'_, S>],
+    field: FieldId,
+    query: &WordQuery,
+    params: Bm25Params,
+    k: usize,
+) -> Result<Vec<Found>, CorruptSegment> {
     let Some(spec) = views
         .iter()
         .find_map(|view| view.segment.field(field))
@@ -126,13 +150,12 @@ pub fn search<S: Source>(
         return Ok(Vec::new());
     }
     let bm25 = Bm25::new(params_for(spec, params), collection(views, field));
-    let mut query = Query {
+    let (found_terms, weights) = expand::resolve(views, field, query, &bm25)?;
+    let query = Query {
         field,
-        weights: Vec::new(),
+        weights,
         bm25: &bm25,
     };
-    let (found_terms, weights) = term_postings(views, field, terms, &bm25)?;
-    query.weights = weights;
     let mut ranked: Vec<Ranked> = Vec::new();
     // Largest segments first: they raise the floor soonest, so smaller ones prune more.
     let mut order: Vec<usize> = (0..views.len()).collect();
