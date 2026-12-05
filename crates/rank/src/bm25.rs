@@ -126,6 +126,20 @@ pub struct Bm25 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TermWeight(u32);
 
+impl TermWeight {
+    /// The weight times `numerator / denominator`, rounded down; a zero `denominator` gives a
+    /// zero weight. A query term standing for a term near the one asked for (a misspelling of
+    /// it, say) counts for less than the term itself.
+    #[must_use]
+    pub fn scaled(self, numerator: u32, denominator: u32) -> Self {
+        let scaled = u64::from(self.0)
+            .saturating_mul(u64::from(numerator))
+            .checked_div(u64::from(denominator))
+            .unwrap_or(0);
+        Self(u32::try_from(scaled).unwrap_or(u32::MAX))
+    }
+}
+
 impl Bm25 {
     /// BM25 with `params` over a field with statistics `stats`.
     #[must_use]
@@ -319,13 +333,6 @@ pub struct Bm25Term<'a> {
 }
 
 impl Bm25Term<'_> {
-    /// `idf · (k1 + 1)`: the contribution a posting approaches as its tf grows, and the most
-    /// any posting of the term contributes.
-    #[must_use]
-    pub const fn weight(&self) -> u32 {
-        self.weight
-    }
-
     /// The contribution of frequency `tf` in a document of norm `norm`.
     fn part(&self, tf: u8, norm: FieldNorm) -> u32 {
         let tf = u64::from(tf) << FRACTION_BITS;
@@ -356,7 +363,8 @@ impl Scorer for Bm25Term<'_> {
         })
     }
 
-    /// The weight: a part is `weight · tf / (tf + factor)`, never more.
+    /// The weight, `idf · (k1 + 1)`: the contribution a posting approaches as its tf grows, as
+    /// a part is `weight · tf / (tf + factor)`, never more.
     #[inline]
     fn list_bound(&self) -> u32 {
         self.weight
@@ -366,6 +374,14 @@ impl Scorer for Bm25Term<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scaled_weight_rounds_down_and_saturates() {
+        assert_eq!(TermWeight(1000).scaled(2, 3), TermWeight(666));
+        assert_eq!(TermWeight(1000).scaled(1, 1), TermWeight(1000));
+        assert_eq!(TermWeight(1000).scaled(1, 0), TermWeight(0));
+        assert_eq!(TermWeight(u32::MAX).scaled(2, 1), TermWeight(u32::MAX));
+    }
 
     /// The first norm whose fast factor differs from [`length_factor`].
     fn line_mismatch(params: Bm25Params, avg_len: u128) -> Option<FieldNorm> {

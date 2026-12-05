@@ -87,7 +87,10 @@ pub use field::{
 };
 pub use postings::{DeletedDocs, Deletions, ListReader, PositionLists};
 pub use read::{FieldStats, Segment, TermPostings};
-pub use search::{Found, Phrase, PhraseError, PhraseQuery, View, search, search_phrase};
+pub use search::{
+    Edits, Expansions, Found, Fuzzy, Phrase, PhraseError, PhraseQuery, View, Word, WordQuery,
+    search, search_phrase, search_words,
+};
 pub use source::{Source, Spool, Stream};
 pub use write::merge::{Merge, Progress, merge};
 

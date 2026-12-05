@@ -42,6 +42,11 @@ pub fn concorde_segment::PhraseError::from(concorde_segment::CorruptSegment) -> 
 impl core::error::Error for concorde_segment::CorruptSegment
 impl core::fmt::Display for concorde_segment::CorruptSegment
 pub fn concorde_segment::CorruptSegment::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum concorde_segment::Edits
+pub concorde_segment::Edits::One
+pub concorde_segment::Edits::Two
+impl concorde_segment::Edits
+pub const fn concorde_segment::Edits::get(self) -> u8
 #[non_exhaustive] pub enum concorde_segment::Frequencies
 pub concorde_segment::Frequencies::Kept
 pub concorde_segment::Frequencies::Omitted
@@ -93,6 +98,10 @@ pub concorde_segment::Positions::Omitted
 #[non_exhaustive] pub enum concorde_segment::Progress
 pub concorde_segment::Progress::Done(u64)
 pub concorde_segment::Progress::Running
+#[non_exhaustive] pub enum concorde_segment::Word<'q>
+pub concorde_segment::Word::Exact(&'q [u8])
+pub concorde_segment::Word::Fuzzy(concorde_segment::Fuzzy<'q>)
+pub concorde_segment::Word::Prefix(&'q [u8])
 pub struct concorde_segment::Analyzer
 impl concorde_segment::Analyzer
 pub const fn concorde_segment::Analyzer::new(u32, u32) -> Self
@@ -119,6 +128,12 @@ pub const fn concorde_segment::DuplicateField::field(self) -> concorde_segment::
 impl core::error::Error for concorde_segment::DuplicateField
 impl core::fmt::Display for concorde_segment::DuplicateField
 pub fn concorde_segment::DuplicateField::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct concorde_segment::Expansions(_)
+impl concorde_segment::Expansions
+pub const fn concorde_segment::Expansions::get(self) -> u16
+pub const fn concorde_segment::Expansions::new(core::num::nonzero::NonZeroU16) -> Self
+impl core::default::Default for concorde_segment::Expansions
+pub fn concorde_segment::Expansions::default() -> Self
 pub struct concorde_segment::FieldId(_)
 impl concorde_segment::FieldId
 pub const fn concorde_segment::FieldId::get(self) -> u16
@@ -146,6 +161,10 @@ pub const fn concorde_segment::Found::docid(&self) -> u32
 pub fn concorde_segment::Found::key(&self) -> &[u8]
 pub const fn concorde_segment::Found::score(&self) -> u32
 pub const fn concorde_segment::Found::view(&self) -> usize
+pub struct concorde_segment::Fuzzy<'q>
+impl<'q> concorde_segment::Fuzzy<'q>
+pub const fn concorde_segment::Fuzzy<'q>::from_term(self, &'q [u8]) -> Self
+pub const fn concorde_segment::Fuzzy<'q>::new(&'q str, concorde_segment::Edits) -> Self
 pub struct concorde_segment::Key(_)
 impl concorde_segment::Key
 pub fn concorde_segment::Key::as_bytes(&self) -> &[u8]
@@ -190,6 +209,7 @@ pub struct concorde_segment::PhraseQuery
 impl concorde_segment::PhraseQuery
 pub const fn concorde_segment::PhraseQuery::is_empty(&self) -> bool
 pub fn concorde_segment::PhraseQuery::new<T: core::convert::AsRef<[u8]>>(impl core::iter::traits::collect::IntoIterator<Item = concorde_segment::Phrase>, impl core::iter::traits::collect::IntoIterator<Item = T>) -> Self
+pub fn concorde_segment::PhraseQuery::with_words(impl core::iter::traits::collect::IntoIterator<Item = concorde_segment::Phrase>, concorde_segment::WordQuery) -> Self
 impl core::convert::From<concorde_segment::Phrase> for concorde_segment::PhraseQuery
 pub fn concorde_segment::PhraseQuery::from(concorde_segment::Phrase) -> Self
 pub struct concorde_segment::PositionLists<'a>
@@ -250,6 +270,10 @@ pub fn concorde_segment::View<'_, S>::fmt(&self, &mut core::fmt::Formatter<'_>) 
 impl<S> core::clone::Clone for concorde_segment::View<'_, S>
 pub fn concorde_segment::View<'_, S>::clone(&self) -> Self
 impl<S> core::marker::Copy for concorde_segment::View<'_, S>
+pub struct concorde_segment::WordQuery
+impl concorde_segment::WordQuery
+pub fn concorde_segment::WordQuery::new<'q>(impl core::iter::traits::collect::IntoIterator<Item = concorde_segment::Word<'q>>) -> Self
+pub fn concorde_segment::WordQuery::with_expansions(self, concorde_segment::Expansions) -> Self
 pub trait concorde_segment::Deletions
 pub fn concorde_segment::Deletions::is_deleted(&self, u32) -> bool
 pub fn concorde_segment::Deletions::live_run(&self, u32) -> core::option::Option<core::ops::range::RangeInclusive<u32>>
@@ -274,3 +298,4 @@ pub fn concorde_segment::Spool::write(&mut self, concorde_segment::Stream, u64, 
 pub fn concorde_segment::merge<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_segment::MergeError>
 pub fn concorde_segment::search<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &[&[u8]], concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::search_phrase<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &concorde_segment::PhraseQuery, concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::PhraseError>
+pub fn concorde_segment::search_words<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &concorde_segment::WordQuery, concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::CorruptSegment>

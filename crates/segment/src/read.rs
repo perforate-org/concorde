@@ -37,6 +37,54 @@ pub struct Segment<S> {
     norms: BTreeMap<FieldId, Vec<u8>>,
 }
 
+/// What [`Segment::walk_terms`] does with the dictionary.
+pub(crate) trait TermWalk {
+    /// Takes `term` and where its lists are, and says where to go on.
+    fn visit(&mut self, term: &[u8], lists: TermLists) -> Step;
+}
+
+/// Where a walk goes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// To the next term.
+    Next,
+    /// To the first term at or after these bytes: none before them is wanted.
+    Seek(Vec<u8>),
+    /// No later term is wanted.
+    Stop,
+}
+
+/// A walk through one dictionary block: the terms it wants start at `from` in `field`.
+struct BlockWalk<'w, W> {
+    field: FieldId,
+    from: Vec<u8>,
+    walk: &'w mut W,
+    /// Where the walk stands after the entries so far.
+    step: Result<Step, CorruptSegment>,
+}
+
+impl<W: TermWalk> BlockWalk<'_, W> {
+    /// Hands the walk the entry of `key` if it is a term of the field at or after `from` and the
+    /// walk goes on, moving `from` to where a seek asks. Terms of other fields pass unvisited;
+    /// [`Segment::walk_terms`] stops at the first block past the field.
+    fn entry(&mut self, key: &[u8], lists: TermLists) {
+        let Ok(Step::Next | Step::Seek(_)) = self.step else {
+            return;
+        };
+        let Some((of, term)) = split_term_key(key) else {
+            self.step = Err(CorruptSegment::Order);
+            return;
+        };
+        if of == self.field && term >= self.from.as_slice() {
+            let next = self.walk.visit(term, lists);
+            if let Step::Seek(target) = &next {
+                self.from.clone_from(target);
+            }
+            self.step = Ok(next);
+        }
+    }
+}
+
 /// A dictionary block as the term index locates it.
 #[derive(Clone, Debug)]
 struct TermBlock {
@@ -294,20 +342,90 @@ impl<S: Source> Segment<S> {
         field: FieldId,
         term: &[u8],
     ) -> Result<Option<TermPostings<'_>>, CorruptSegment> {
-        let target = term_key(field, term);
         let Some(entry) = self.entry(field) else {
             return Ok(None);
         };
         let spec = entry.spec();
+        self.term_lists(field, term)?
+            .map(|lists| self.postings_of(lists, spec))
+            .transpose()
+    }
+
+    /// Where the lists of `term` in `field` are, or `None` when the segment does not have it.
+    pub(crate) fn term_lists(
+        &self,
+        field: FieldId,
+        term: &[u8],
+    ) -> Result<Option<TermLists>, CorruptSegment> {
+        if self.entry(field).is_none() {
+            return Ok(None);
+        }
+        let target = term_key(field, term);
         let block = self
             .term_index
             .partition_point(|block| block.first.as_slice() <= target.as_slice());
         let Some(at) = block.checked_sub(1) else {
             return Ok(None);
         };
-        self.with_term_block(at, |block| block.find(&target))?
-            .map(|lists| self.postings_of(lists, spec))
-            .transpose()
+        self.with_term_block(at, |block| block.find(&target))
+    }
+
+    /// Hands `walk` the terms of `field` from `from` on, in byte order, until it stops. A seek
+    /// past the end of the block being read goes straight to the block holding its target, so
+    /// the blocks between are never read.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment`] when a dictionary block it reads is damaged.
+    pub(crate) fn walk_terms(
+        &self,
+        field: FieldId,
+        from: &[u8],
+        walk: &mut impl TermWalk,
+    ) -> Result<(), CorruptSegment> {
+        let mut from = from.to_vec();
+        let mut at = self.block_of(field, &from);
+        while let Some(block) = self.term_index.get(at) {
+            if split_term_key(&block.first).is_some_and(|(of, _)| of > field) {
+                return Ok(());
+            }
+            match self.walk_block(at, field, from, walk)? {
+                (Step::Stop, _) => return Ok(()),
+                (Step::Next | Step::Seek(_), last) => from = last,
+            }
+            at = self.block_of(field, &from).max(at.saturating_add(1));
+        }
+        Ok(())
+    }
+
+    /// The dictionary block that would hold `term` of `field`: the last whose first key is not
+    /// after it, or the first.
+    fn block_of(&self, field: FieldId, term: &[u8]) -> usize {
+        let key = term_key(field, term);
+        self.term_index
+            .partition_point(|block| block.first.as_slice() <= key.as_slice())
+            .saturating_sub(1)
+    }
+
+    /// Hands `walk` the terms of `field` from `from` on in dictionary block `at`, and says
+    /// whether the walk goes on past the block, and from where.
+    fn walk_block(
+        &self,
+        at: usize,
+        field: FieldId,
+        from: Vec<u8>,
+        walk: &mut impl TermWalk,
+    ) -> Result<(Step, Vec<u8>), CorruptSegment> {
+        let mut entries = BlockWalk {
+            field,
+            from,
+            walk,
+            step: Ok(Step::Next),
+        };
+        self.with_term_block(at, |terms| {
+            terms.scan(|key, lists| entries.entry(key, lists))
+        })?;
+        Ok((entries.step?, entries.from))
     }
 
     /// Dictionary blocks in the image.

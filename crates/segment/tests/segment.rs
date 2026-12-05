@@ -10,10 +10,10 @@
 use concorde_index::Posting;
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, Norms};
 use concorde_segment::{
-    Analyzer, BuildError, CorruptSegment, DeletedDocs, Document, FieldId, FieldSpec, Frequencies,
-    LengthNorms, Merge, MergeError, Phrase, PhraseError, PhraseQuery, PositionLists, Positions,
-    Progress, Schema, Segment, SegmentWriter, Source, Spool, SpoolError, Stream, View, merge,
-    search, search_phrase,
+    Analyzer, BuildError, CorruptSegment, DeletedDocs, Document, Edits, Expansions, FieldId,
+    FieldSpec, Frequencies, Fuzzy, LengthNorms, Merge, MergeError, Phrase, PhraseError,
+    PhraseQuery, PositionLists, Positions, Progress, Schema, Segment, SegmentWriter, Source, Spool,
+    SpoolError, Stream, View, Word, WordQuery, merge, search, search_phrase, search_words,
 };
 use proptest::prelude::*;
 extern crate alloc;
@@ -403,6 +403,91 @@ fn copying_sources_read_only_what_a_query_needs() {
     assert_eq!(merged, image);
 }
 
+/// The five-letter word over `a..=h` numbered `n`.
+fn five_letters(n: u32) -> String {
+    (0..5)
+        .rev()
+        .map(|digit| char::from(b'a' + u8::try_from((n >> (3 * digit)) & 7).unwrap()))
+        .collect()
+}
+
+#[test]
+fn expansions_read_only_the_dictionary_blocks_that_may_hold_their_terms() {
+    // Every five-letter word over a..=h, one per document: some two hundred dictionary blocks,
+    // then as many blocks of tags, which no walk over the body reads.
+    let docs: Vec<Doc> = (0..32_768)
+        .map(|n| Doc {
+            key: format!("k{n:05}").into_bytes(),
+            body: vec![five_letters(n)],
+            tags: vec![format!("t{n:05}")],
+            text: vec![],
+        })
+        .collect();
+    let copying = Copying {
+        image: write(&docs),
+        read: Cell::new(0),
+    };
+    let segment = Segment::open(&copying).unwrap();
+    let none = DeletedDocs::new();
+    let views = [View::new(&segment, &none)];
+    let ranked = |word: Word<'_>, limit: u16| {
+        let before = copying.read.get();
+        let expansions = Expansions::new(core::num::NonZeroU16::new(limit).unwrap());
+        let query = WordQuery::new([word]).with_expansions(expansions);
+        let found = search_words(&views, BODY, &query, Bm25Params::default(), 40_000).unwrap();
+        let mut keys: Vec<Vec<u8>> = found.iter().map(|hit| hit.key().to_vec()).collect();
+        keys.sort();
+        (keys, copying.read.get() - before)
+    };
+    let at = |pattern: &str, edits: usize| -> Vec<Vec<u8>> {
+        docs.iter()
+            .filter(|doc| edit_distance(pattern, &doc.body[0]) == edits)
+            .map(|doc| doc.key.clone())
+            .collect()
+    };
+    let (everything, _) = ranked(Word::Prefix(b""), u16::MAX);
+    assert_eq!(everything.len(), 32_768);
+    // A word the dictionary has stands for itself; one it lacks for its nearest terms.
+    let (itself, _) = ranked(Word::Fuzzy(Fuzzy::new("abcda", Edits::One)), u16::MAX);
+    assert_eq!(itself, at("abcda", 0));
+    let (fuzzy, _) = ranked(Word::Fuzzy(Fuzzy::new("abcdx", Edits::Two)), u16::MAX);
+    assert_eq!(fuzzy, at("abcdx", 1));
+    assert_eq!(fuzzy.len(), 8);
+    let (two, _) = ranked(Word::Fuzzy(Fuzzy::new("dcbxy", Edits::Two)), u16::MAX);
+    assert_eq!(two, at("dcbxy", 2));
+    let (none, _) = ranked(Word::Fuzzy(Fuzzy::new("dcbxy", Edits::One)), u16::MAX);
+    assert!(none.is_empty());
+    let (prefix, _) = ranked(Word::Prefix(b"cad"), u16::MAX);
+    assert_eq!(prefix.len(), 64);
+    assert!(prefix.iter().all(|key| at("cad", 2).contains(key)));
+    // Keeping one term, a walk reads the dictionary blocks it visits and one posting list.
+    let (_, dictionary) = ranked(Word::Prefix(b""), 1);
+    let (_, fuzzy_walk) = ranked(Word::Fuzzy(Fuzzy::new("abcdx", Edits::One)), 1);
+    let (_, prefix_walk) = ranked(Word::Prefix(b"cad"), 1);
+    // Seeking past the starts no term within the edits can have skips most blocks.
+    assert!(fuzzy_walk * 4 < dictionary, "{fuzzy_walk} of {dictionary}");
+    let (_, last_walk) = ranked(Word::Fuzzy(Fuzzy::new("hhhhx", Edits::One)), 1);
+    assert!(last_walk * 4 < dictionary, "{last_walk} of {dictionary}");
+    assert!(
+        prefix_walk * 8 < dictionary,
+        "{prefix_walk} of {dictionary}"
+    );
+    let (beyond, _) = ranked(
+        Word::Fuzzy(Fuzzy::new("abcdx", Edits::One).from_term(b"abcdf")),
+        u16::MAX,
+    );
+    let wanted: Vec<Vec<u8>> = docs
+        .iter()
+        .filter(|doc| ["abcdf", "abcdg", "abcdh"].contains(&doc.body[0].as_str()))
+        .map(|doc| doc.key.clone())
+        .collect();
+    assert_eq!(beyond, wanted);
+    // The first tags share a block with the last body words; a walk starts in that block.
+    let tags = WordQuery::new([Word::Prefix(b"t0000")]);
+    let found = search_words(&views, TAGS, &tags, Bm25Params::default(), 100).unwrap();
+    assert_eq!(found.len(), 10);
+}
+
 #[test]
 fn writer_and_schema_errors() {
     let mut writer = SegmentWriter::new(schema());
@@ -682,6 +767,21 @@ fn phrase_queries_require_every_phrase_and_score_the_other_terms() {
     assert!(without.is_empty());
     assert!(!PhraseQuery::new([xy()], ["x"]).is_empty());
     assert_eq!(ranked(&without), []);
+    // Prefix and fuzzy words score as the terms they expand to.
+    let prefix = ranked(&PhraseQuery::with_words(
+        [xy()],
+        WordQuery::new([
+            Word::Prefix(b"w"),
+            Word::Fuzzy(Fuzzy::new("absent", Edits::One)),
+        ]),
+    ));
+    assert_eq!(prefix, with_w);
+    let fuzzy = ranked(&PhraseQuery::with_words(
+        [xy()],
+        WordQuery::new([Word::Fuzzy(Fuzzy::new("zz", Edits::One))]),
+    ));
+    let keys: Vec<&[u8]> = fuzzy.iter().map(|(key, _)| key.as_slice()).collect();
+    assert_eq!(keys, [&b"a"[..], b"b"]);
 }
 
 #[test]
@@ -1175,6 +1275,232 @@ proptest! {
 }
 
 /// The positions of every posting of `lists`, in list order.
+/// The optimal string alignment distance between `a` and `b`.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let width = b.len() + 1;
+    let mut table: Vec<usize> = Vec::new();
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            let value = edit_cell(&table, width, (&a, &b), (i, j));
+            table.push(value);
+        }
+    }
+    *table.last().unwrap()
+}
+
+/// Cell `(i, j)` of [`edit_distance`]'s table, from the cells before it.
+fn edit_cell(
+    table: &[usize],
+    width: usize,
+    (a, b): (&[char], &[char]),
+    (i, j): (usize, usize),
+) -> usize {
+    let get = |i: usize, j: usize| *table.get(i * width + j).unwrap();
+    if i == 0 || j == 0 {
+        return i.max(j);
+    }
+    let best = (get(i - 1, j).min(get(i, j - 1)) + 1)
+        .min(get(i - 1, j - 1) + usize::from(a.get(i - 1) != b.get(j - 1)));
+    let swapped = i > 1 && j > 1 && a.get(i - 1) == b.get(j - 2) && a.get(i - 2) == b.get(j - 1);
+    if swapped {
+        best.min(get(i - 2, j - 2) + 1)
+    } else {
+        best
+    }
+}
+
+/// A word of the model query: how it matches a term, and the term's edits when it does.
+#[derive(Clone, Debug)]
+enum ModelWord {
+    Exact(String),
+    Prefix(String),
+    Fuzzy(String, Edits),
+}
+
+impl ModelWord {
+    fn word(&self) -> Word<'_> {
+        match self {
+            Self::Exact(term) => Word::Exact(term.as_bytes()),
+            Self::Prefix(prefix) => Word::Prefix(prefix.as_bytes()),
+            Self::Fuzzy(word, edits) => Word::Fuzzy(Fuzzy::new(word, *edits).from_term(b"b")),
+        }
+    }
+
+    fn edits(&self, term: &str) -> Option<usize> {
+        match self {
+            Self::Exact(word) => (term == word).then_some(0),
+            Self::Prefix(prefix) => term.starts_with(prefix.as_str()).then_some(0),
+            Self::Fuzzy(word, edits) => {
+                let found = edit_distance(word, term);
+                (term >= "b" && found <= usize::from(edits.get())).then_some(found)
+            }
+        }
+    }
+}
+
+/// The documents of `segments` ranked for `words` as expansions are specified: each word's
+/// terms over every document (deleted ones too), a fuzzy word's nearest only, the best `limit`
+/// kept, each weighted with the largest document frequency among them, shared by its own
+/// document frequency and scaled by its edits.
+fn expanded_oracle(
+    segments: &[(Vec<Doc>, BTreeSet<Vec<u8>>)],
+    words: &[ModelWord],
+    limit: usize,
+    k: usize,
+) -> Vec<(u32, Vec<u8>)> {
+    let docs: Vec<&Doc> = segments.iter().flat_map(|(docs, _)| docs).collect();
+    let total: u64 = docs.iter().map(|d| long(d.body.len())).sum();
+    let bm25 = Bm25::new(
+        Bm25Params::default(),
+        CollectionStats::new(long(docs.len()), total),
+    );
+    let vocabulary: BTreeSet<&str> = docs
+        .iter()
+        .flat_map(|d| d.body.iter().map(String::as_str))
+        .collect();
+    let df = |term: &str| long(docs.iter().filter(|d| d.tf(BODY, term) > 0).count());
+    // Every query term: its text and its weight.
+    let mut terms: Vec<(String, concorde_rank::TermWeight)> = Vec::new();
+    for word in words {
+        let mut found: Vec<(usize, u64, String)> = match word {
+            ModelWord::Exact(term) => vec![(0, df(term), term.clone())],
+            ModelWord::Prefix(_) | ModelWord::Fuzzy(..) => vocabulary
+                .iter()
+                .filter_map(|term| word.edits(term).map(|e| (e, df(term), (*term).to_owned())))
+                .collect(),
+        };
+        found.sort_by(|a, b| {
+            (a.0, core::cmp::Reverse(a.1), &a.2).cmp(&(b.0, core::cmp::Reverse(b.1), &b.2))
+        });
+        // A fuzzy word keeps only its nearest terms.
+        if let Some(nearest) = found.first().map(|f| f.0) {
+            found.retain(|f| f.0 == nearest);
+        }
+        found.truncate(limit);
+        let Some(top) = found.iter().map(|f| f.1).max() else {
+            continue;
+        };
+        let chars = match word {
+            ModelWord::Fuzzy(word, _) => u32::try_from(word.chars().count()).unwrap(),
+            ModelWord::Exact(_) | ModelWord::Prefix(_) => 0,
+        };
+        for (edits, term_df, term) in found {
+            let edits = u32::try_from(edits).unwrap();
+            let share = (
+                u32::try_from(term_df).unwrap(),
+                u32::try_from(top).unwrap().max(1),
+            );
+            let weight = bm25.weight(top).scaled(share.0, share.1);
+            let weight = if edits == 0 {
+                weight
+            } else {
+                weight.scaled(chars.saturating_sub(edits).max(1), chars.max(1))
+            };
+            terms.push((term, weight));
+        }
+    }
+    let empty = Impacts::new(&[]).unwrap();
+    let mut ranked = Vec::new();
+    for (segment, deleted) in segments {
+        let segment = sorted(segment);
+        let norms: Vec<u8> = segment
+            .iter()
+            .map(|d| FieldNorm::from_len(u32::try_from(d.body.len()).unwrap()).to_byte())
+            .collect();
+        for (docid, doc) in (0u32..).zip(&segment) {
+            let matched: Vec<&(String, concorde_rank::TermWeight)> = terms
+                .iter()
+                .filter(|(term, _)| doc.tf(BODY, term) > 0)
+                .collect();
+            if deleted.contains(&doc.key) || matched.is_empty() {
+                continue;
+            }
+            let score = matched
+                .iter()
+                .map(|(term, weight)| {
+                    let scorer = bm25.scorer(*weight, Norms::new(&norms), empty);
+                    let posting = Posting::new(docid, doc.stored_tf(BODY, term));
+                    concorde_index::Scorer::score(&scorer, posting)
+                })
+                .fold(0u32, u32::saturating_add);
+            ranked.push((score, doc.key.clone()));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    ranked.truncate(k);
+    ranked
+}
+
+fn model_word() -> impl Strategy<Value = ModelWord> {
+    prop_oneof![
+        "[a-d]{1,4}".prop_map(ModelWord::Exact),
+        "[a-d]{0,3}".prop_map(ModelWord::Prefix),
+        ("[a-dé]{1,5}", any::<bool>()).prop_map(|(word, two)| {
+            ModelWord::Fuzzy(word, if two { Edits::Two } else { Edits::One })
+        }),
+    ]
+}
+
+/// Documents whose bodies are words of a vocabulary large enough to fill several dictionary
+/// blocks, so that walks skip blocks.
+fn wordy_docs(at: u8) -> impl Strategy<Value = (Vec<Doc>, Vec<bool>)> {
+    let doc = (0u32..400, proptest::collection::vec("[a-dé]{1,5}", 1..20)).prop_map(
+        move |(key, body)| Doc {
+            key: format!("{}doc/{key}", char::from(b'a' + at)).into_bytes(),
+            body,
+            tags: Vec::new(),
+            text: Vec::new(),
+        },
+    );
+    (
+        proptest::collection::vec(doc, 0..120),
+        proptest::collection::vec(any::<bool>(), 120),
+    )
+        .prop_map(|(docs, deleted)| {
+            let mut seen = BTreeSet::new();
+            let docs: Vec<Doc> = docs
+                .into_iter()
+                .filter(|d| seen.insert(d.key.clone()))
+                .collect();
+            (docs, deleted)
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn expanded_words_rank_like_the_model(
+        first in wordy_docs(0),
+        second in wordy_docs(1),
+        words in proptest::collection::vec(model_word(), 1..4),
+        limit in 1u16..8,
+        k in prop_oneof![1usize..12, Just(10_000)],
+    ) {
+        let segments: Vec<(Vec<Doc>, BTreeSet<Vec<u8>>)> = [first, second]
+            .into_iter()
+            .map(|(docs, deleted)| {
+                let gone = sorted(&docs).into_iter().zip(deleted).filter(|(_, d)| *d).map(|(d, _)| d.key).collect();
+                (docs, gone)
+            })
+            .collect();
+        let images: Vec<Vec<u8>> = segments.iter().map(|(docs, _)| write(docs)).collect();
+        let opened: Vec<Segment<&Vec<u8>>> = images.iter().map(|i| Segment::open(i).unwrap()).collect();
+        let deletions: Vec<DeletedDocs> = opened
+            .iter()
+            .zip(&segments)
+            .map(|(s, (_, gone))| gone.iter().map(|key| s.docid(key).unwrap().unwrap()).collect())
+            .collect();
+        let views: Vec<View<'_, &Vec<u8>>> = opened.iter().zip(&deletions).map(|(s, d)| View::new(s, d)).collect();
+        let expansions = Expansions::new(core::num::NonZeroU16::new(limit).unwrap());
+        let query = WordQuery::new(words.iter().map(ModelWord::word)).with_expansions(expansions);
+        let found = search_words(&views, BODY, &query, Bm25Params::default(), k).unwrap();
+        let got: Vec<(u32, Vec<u8>)> = found.iter().map(|f| (f.score(), f.key().to_vec())).collect();
+        prop_assert_eq!(got, expanded_oracle(&segments, &words, usize::from(limit), k));
+    }
+}
+
 fn every_entry(lists: &PositionLists<'_>) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     (0..lists.len())

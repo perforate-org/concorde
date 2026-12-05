@@ -121,11 +121,9 @@ impl<A: Analyzer> Retriever for RankIndex<A> {
             let Some(list) = self.terms.get(&unit) else {
                 continue;
             };
-            let term = bm25.term(
-                u64::from(list.document_frequency),
-                Norms::new(&self.norms),
-                list.impacts.impacts(),
-            );
+            // As `concorde-segment` builds it: the weight, then the scorer of one list.
+            let weight = bm25.weight(u64::from(list.document_frequency));
+            let term = bm25.scorer(weight, Norms::new(&self.norms), list.impacts.impacts());
             let reader = FreqVarintReader::new(&list.postings).map_err(engine)?;
             lists.push(QueryList::new(reader, term));
         }
@@ -152,7 +150,7 @@ impl<A: Analyzer> Retriever for RankIndex<A> {
 }
 
 /// A real parameter in thousandths, rounded; negative values and NaN are zero.
-fn thousandths(x: f64) -> u32 {
+pub(crate) fn thousandths(x: f64) -> u32 {
     saturating_from_real((x * 1000.0).round())
 }
 

@@ -17,8 +17,6 @@ pub const fn concorde_rank::Bm25Params::new(concorde_rank::K1, concorde_rank::B)
 impl core::default::Default for concorde_rank::Bm25Params
 pub fn concorde_rank::Bm25Params::default() -> Self
 pub struct concorde_rank::Bm25Term<'a>
-impl concorde_rank::Bm25Term<'_>
-pub const fn concorde_rank::Bm25Term<'_>::weight(&self) -> u32
 impl concorde_index::score::Scorer for concorde_rank::Bm25Term<'_>
 pub fn concorde_rank::Bm25Term<'_>::block_bound(&mut self, usize) -> u32
 pub fn concorde_rank::Bm25Term<'_>::list_bound(&self) -> u32
@@ -74,4 +72,6 @@ impl<'a> concorde_rank::Norms<'a>
 pub fn concorde_rank::Norms<'a>::get(self, u32) -> concorde_rank::FieldNorm
 pub const fn concorde_rank::Norms<'a>::new(&'a [u8]) -> Self
 pub struct concorde_rank::TermWeight(_)
+impl concorde_rank::TermWeight
+pub fn concorde_rank::TermWeight::scaled(self, u32, u32) -> Self
 pub const concorde_rank::SCORE_SCALE: u32

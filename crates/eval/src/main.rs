@@ -4,7 +4,8 @@
 //! concorde-eval [--split test] [--scoring tf-sum,bm25,rank-bm25] [--k1 1.2] [--b 0.75]
 //!               [--analyzer simple,words+snowball,ipadic-lemma,...] [--ipadic DIR]
 //!               [--language CODE]
-//!               [--passes 1] [--json report.json] [--trec DIR] DATASET_DIR...
+//!               [--passes 1] [--json report.json] [--trec DIR]
+//!               [--expand exact,fuzzy,prefix] [--perturb none,typo,truncate] DATASET_DIR...
 //! ```
 //!
 //! Prints a Markdown report; `--json` also writes the full report as JSON, and `--trec DIR`
@@ -37,18 +38,25 @@
 //! - `tf-sum`: Gleaph's current `1 + tf` per matched term;
 //! - `bm25`: BM25 with length normalization baked into a byte per posting at index time;
 //! - `rank-bm25`: `concorde-rank`'s BM25, normalizing at query time from a norm byte per
-//!   document.
+//!   document;
+//! - `segment`: `concorde-segment` itself (the same BM25 as `rank-bm25`), once per expansion of
+//!   `--expand`: `exact` words, `fuzzy` words within their `AUTO` edits, or the last word a
+//!   `prefix`.
+//!
+//! `--perturb` runs each dataset once per perturbation of its queries: `none` as written,
+//! `typo` with one edit in one word, `truncate` with the last word cut to half; a perturbed
+//! dataset is reported as `<name>+<perturbation>`.
 
 use concorde_eval::{
     Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Elision, Emission, EvalError,
-    Forms, Hangul, Language, MorphAnalyzer, RankIndex, Report, Retriever, RunConfig, RunReport,
-    ScriptDictionary, SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, TfSum, Thai,
-    WordAnalyzer, WordOptions, evaluate,
+    Expansion, Forms, Hangul, Language, MorphAnalyzer, Perturbation, RankIndex, Report, Retriever,
+    RunConfig, RunReport, ScriptDictionary, SegmentIndex, SimpleAnalyzer, Stemming, StopWords,
+    SyllableBigrams, TfSum, Thai, WordAnalyzer, WordOptions, evaluate,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] [--expand exact,fuzzy,prefix] [--perturb none,typo,truncate] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +64,7 @@ enum ScoringChoice {
     TfSum,
     Bm25,
     RankBm25,
+    Segment,
 }
 
 /// An analyzer named on the command line.
@@ -80,6 +89,8 @@ struct Args {
     passes: u32,
     json: Option<PathBuf>,
     trec: Option<PathBuf>,
+    expansions: Vec<Expansion>,
+    perturbations: Vec<Option<Perturbation>>,
     datasets: Vec<PathBuf>,
 }
 
@@ -102,6 +113,8 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         passes: 1,
         json: None,
         trec: None,
+        expansions: vec![Expansion::Exact],
+        perturbations: vec![None],
         datasets: Vec::new(),
     };
     while let Some(arg) = raw.next() {
@@ -119,6 +132,8 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--passes" => args.passes = number(&value()?)?,
             "--json" => args.json = Some(PathBuf::from(value()?)),
             "--trec" => args.trec = Some(PathBuf::from(value()?)),
+            "--expand" => args.expansions = expansions(&value()?)?,
+            "--perturb" => args.perturbations = perturbations(&value()?)?,
             "-h" | "--help" => return Err(USAGE.to_owned()),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}\n{USAGE}")),
             _ => args.datasets.push(PathBuf::from(arg)),
@@ -136,9 +151,32 @@ fn scorings(list: &str) -> Result<Vec<ScoringChoice>, String> {
             "tf-sum" => Ok(ScoringChoice::TfSum),
             "bm25" => Ok(ScoringChoice::Bm25),
             "rank-bm25" => Ok(ScoringChoice::RankBm25),
+            "segment" => Ok(ScoringChoice::Segment),
             other => Err(format!(
                 "unknown scoring {other:?} (tf-sum, bm25, rank-bm25)"
             )),
+        })
+        .collect()
+}
+
+fn expansions(list: &str) -> Result<Vec<Expansion>, String> {
+    list.split(',')
+        .map(|name| match name.trim() {
+            "exact" => Ok(Expansion::Exact),
+            "fuzzy" => Ok(Expansion::Fuzzy),
+            "prefix" => Ok(Expansion::Prefix),
+            other => Err(format!("unknown expansion {other}\n{USAGE}")),
+        })
+        .collect()
+}
+
+fn perturbations(list: &str) -> Result<Vec<Option<Perturbation>>, String> {
+    list.split(',')
+        .map(|name| match name.trim() {
+            "none" => Ok(None),
+            "typo" => Ok(Some(Perturbation::Typo)),
+            "truncate" => Ok(Some(Perturbation::Truncate)),
+            other => Err(format!("unknown perturbation {other}\n{USAGE}")),
         })
         .collect()
 }
@@ -296,20 +334,30 @@ fn open(
     })
 }
 
-fn engine<'a>(
+fn engines<'a>(
     analyzer: &'a dyn Analyzer,
     scoring: ScoringChoice,
     args: &Args,
-) -> Result<Box<dyn Retriever + 'a>, EvalError> {
+) -> Result<Vec<Box<dyn Retriever + 'a>>, EvalError> {
     Ok(match scoring {
-        ScoringChoice::TfSum => Box::new(ConcordeIndex::new(analyzer, TfSum::new())),
-        ScoringChoice::Bm25 => Box::new(ConcordeIndex::new(analyzer, Bm25::new(args.k1, args.b))),
-        ScoringChoice::RankBm25 => Box::new(RankIndex::new(analyzer, args.k1, args.b)?),
+        ScoringChoice::TfSum => vec![Box::new(ConcordeIndex::new(analyzer, TfSum::new()))],
+        ScoringChoice::Bm25 => vec![Box::new(ConcordeIndex::new(
+            analyzer,
+            Bm25::new(args.k1, args.b),
+        ))],
+        ScoringChoice::RankBm25 => vec![Box::new(RankIndex::new(analyzer, args.k1, args.b)?)],
+        ScoringChoice::Segment => args
+            .expansions
+            .iter()
+            .map(|&expansion| {
+                SegmentIndex::new(analyzer, (args.k1, args.b), expansion)
+                    .map(|index| -> Box<dyn Retriever + 'a> { Box::new(index) })
+            })
+            .collect::<Result<_, _>>()?,
     })
 }
 
 fn run(args: &Args) -> Result<Report, EvalError> {
-    let config = RunConfig::with_passes(args.passes);
     let mut report = Report::new();
     let dictionaries = Dictionaries::open(args)?;
     for dir in &args.datasets {
@@ -319,17 +367,38 @@ fn run(args: &Args) -> Result<Report, EvalError> {
             .iter()
             .map(|choice| open(*choice, &dictionaries, &language))
             .collect::<Result<Vec<_>, _>>()?;
-        let dataset = Dataset::load_beir(dir, &args.split)?;
+        let loaded = Dataset::load_beir(dir, &args.split)?;
+        let datasets: Vec<Dataset> = args
+            .perturbations
+            .iter()
+            .map(|perturbation| perturbation.map_or_else(|| loaded.clone(), |p| p.dataset(&loaded)))
+            .collect();
         for analyzer in &analyzers {
             for scoring in &args.scorings {
-                let mut engine = engine(analyzer.as_ref(), *scoring, args)?;
-                let run = evaluate(&dataset, engine.as_mut(), &config)?;
-                write_trec(args.trec.as_deref(), &dataset, &run)?;
-                report.push(run);
+                let engines = engines(analyzer.as_ref(), *scoring, args)?;
+                run_each(engines, &datasets, args, &mut report)?;
             }
         }
     }
     Ok(report)
+}
+
+/// Evaluates every engine on every dataset into `report`.
+fn run_each(
+    engines: Vec<Box<dyn Retriever + '_>>,
+    datasets: &[Dataset],
+    args: &Args,
+    report: &mut Report,
+) -> Result<(), EvalError> {
+    let config = RunConfig::with_passes(args.passes);
+    for mut engine in engines {
+        for dataset in datasets {
+            let run = evaluate(dataset, engine.as_mut(), &config)?;
+            write_trec(args.trec.as_deref(), dataset, &run)?;
+            report.push(run);
+        }
+    }
+    Ok(())
 }
 
 /// Writes `run` as `dir/<dataset>.<retriever>.trec` when `--trec dir` was given.

@@ -19,7 +19,7 @@ use crate::field::{FieldId, Positions};
 use crate::postings::LiveReader;
 use crate::postings::{ListReader, PositionLists};
 use crate::read::{FieldStats, TermPostings};
-use crate::search::Found;
+use crate::search::{Found, Word, WordQuery};
 use crate::source::Source;
 use alloc::vec::Vec;
 use concorde_index::{Posting, PostingReader, Scorer};
@@ -72,15 +72,14 @@ impl Phrase {
     }
 }
 
-/// What [`search_phrase`] looks for: phrases a match must hold, every one of them, and terms
+/// What [`search_phrase`] looks for: phrases a match must hold, every one of them, and words
 /// that add to a match's score without being required.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhraseQuery {
-    /// The distinct terms: first those of the phrases, then the others, each part in byte
-    /// order.
+    /// The distinct terms of the phrases, in byte order.
     terms: Vec<Vec<u8>>,
-    /// How many of `terms` belong to the phrases.
-    required: usize,
+    /// The other words.
+    others: WordQuery,
     /// Each phrase's units: its term (in `terms`) and its position from the phrase's first.
     phrases: Vec<Vec<(usize, u32)>>,
 }
@@ -93,23 +92,26 @@ impl PhraseQuery {
         phrases: impl IntoIterator<Item = Phrase>,
         terms: impl IntoIterator<Item = T>,
     ) -> Self {
+        let terms: Vec<T> = terms.into_iter().collect();
+        let words = WordQuery::new(terms.iter().map(|term| Word::Exact(term.as_ref())));
+        Self::with_words(phrases, words)
+    }
+
+    /// [`Self::new`] with `words` adding to the score: a prefix or fuzzy word stands for the
+    /// terms it expands to, as in [`search_words`](crate::search_words). An exact word that is
+    /// a term of a phrase or listed twice counts once.
+    #[must_use]
+    pub fn with_words(phrases: impl IntoIterator<Item = Phrase>, words: WordQuery) -> Self {
         let phrases: Vec<Phrase> = phrases
             .into_iter()
             .filter(|phrase| !phrase.is_empty())
             .collect();
-        let mut required: Vec<Vec<u8>> = phrases
+        let mut terms: Vec<Vec<u8>> = phrases
             .iter()
             .flat_map(|phrase| phrase.terms.iter().cloned())
             .collect();
-        required.sort_unstable();
-        required.dedup();
-        let mut optional: Vec<Vec<u8>> = terms
-            .into_iter()
-            .map(|term| term.as_ref().to_vec())
-            .filter(|term| required.binary_search(term).is_err())
-            .collect();
-        optional.sort_unstable();
-        optional.dedup();
+        terms.sort_unstable();
+        terms.dedup();
         let units = phrases
             .iter()
             .map(|phrase| {
@@ -118,16 +120,14 @@ impl PhraseQuery {
                     .iter()
                     .filter_map(|&(term, offset)| {
                         let term = phrase.terms.get(term)?;
-                        Some((required.binary_search(term).ok()?, offset))
+                        Some((terms.binary_search(term).ok()?, offset))
                     })
                     .collect()
             })
             .collect();
-        let count = required.len();
-        required.extend(optional);
         Self {
-            terms: required,
-            required: count,
+            others: words.without_exact(&terms),
+            terms,
             phrases: units,
         }
     }
@@ -213,10 +213,15 @@ pub fn search_phrase<S: Source>(
     }
     let bm25 = Bm25::new(params_for(spec, params), collection(views, field));
     let terms: Vec<&[u8]> = query.terms.iter().map(Vec::as_slice).collect();
-    let (found_terms, weights) = term_postings(views, field, &terms, &bm25)?;
+    let (mut found_terms, mut weights) = term_postings(views, field, &terms, &bm25)?;
+    let (others, other_weights) = super::expand::resolve(views, field, &query.others, &bm25)?;
+    for (found, other) in found_terms.iter_mut().zip(others) {
+        found.extend(other);
+    }
+    weights.extend(other_weights);
     let mut ranked: Vec<Ranked> = Vec::new();
     for (at, (view, postings)) in views.iter().zip(&found_terms).enumerate() {
-        let (required, optional) = postings.split_at(query.required.min(postings.len()));
+        let (required, optional) = postings.split_at(query.terms.len().min(postings.len()));
         // A segment lacking a phrase's term holds no match.
         let Some(required) = required
             .iter()
@@ -442,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn queries_put_phrase_terms_first_and_drop_empty_phrases() {
+    fn queries_keep_phrase_terms_apart_and_drop_empty_phrases() {
         let query = PhraseQuery::new(
             [
                 Phrase::consecutive(["c", "a"]),
@@ -452,8 +457,11 @@ mod tests {
             ["z", "a", "y", "z"],
         );
         let terms: Vec<&[u8]> = query.terms.iter().map(Vec::as_slice).collect();
-        assert_eq!(terms, [&b"a"[..], b"b", b"c", b"y", b"z"]);
-        assert_eq!(query.required, 3);
+        assert_eq!(terms, [&b"a"[..], b"b", b"c"]);
+        assert_eq!(
+            query.others,
+            WordQuery::new([Word::Exact(b"z"), Word::Exact(b"y")])
+        );
         assert_eq!(
             query.phrases,
             [alloc::vec![(2, 0), (0, 1)], alloc::vec![(0, 0), (1, 1)]]
