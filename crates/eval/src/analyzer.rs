@@ -7,7 +7,7 @@ mod words;
 pub use morph::{CjkBigrams, MorphAnalyzer, SyllableBigrams};
 pub use script::ScriptDictionary;
 pub use words::{
-    Diacritics, Elision, Forms, Hangul, Language, Stemming, StopWords, Thai, WordAnalyzer,
+    Diacritics, Elision, Forms, Han, Hangul, Language, Stemming, StopWords, Thai, WordAnalyzer,
     WordOptions,
 };
 

@@ -19,7 +19,8 @@ docid block, and contributions are summed as given. `TfScorer` is the model-free
 plus a tf→part table); BM25, the default model, lives in
 [`concorde-rank`](crates/rank/README.md); snippets and highlights of the matched text in
 [`concorde-highlight`](crates/highlight/README.md). Analyzers live elsewhere (for Japanese, see
-[morph-dict](https://github.com/perforate-org/morph-dict)). The crate is `no_std` + `alloc`.
+[morph-dict](https://github.com/perforate-org/morph-dict)); stemmers the Rust ports of Snowball
+lack (Indonesian) are in [`concorde-stem`](crates/stem/README.md). The crate is `no_std` + `alloc`.
 
 ## Use
 
