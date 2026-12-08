@@ -64,117 +64,95 @@ impl Lemmas {
 }
 
 /// Lucene's `BulgarianStemmer` (Nakov's light stemmer: definite articles, plurals, final
-/// vowels), written out for `char`s.
-#[must_use]
+/// vowels), as tables of suffix rules over `char`s.
 pub(super) fn bulgarian(word: &str) -> String {
     let mut s: Vec<char> = word.chars().collect();
-    let len = bulgarian_len(&mut s);
-    s.truncate(len);
+    if s.len() >= 4 && !first_rule(&mut s, &[(5, "ища", "")]) {
+        apply(&mut s, ARTICLES);
+        if !first_rule(&mut s, PLURALS) && !soft_plural(&mut s) {
+            apply(&mut s, SHORT_PLURALS);
+        }
+        if s.len() > 3 {
+            apply(&mut s, &[(0, "я", "")]);
+            apply(&mut s, &[(0, "а", ""), (0, "о", ""), (0, "е", "")]);
+        }
+        apply(&mut s, &[(4, "ен", "н")]);
+        hard_sign(&mut s);
+    }
     s.into_iter().collect()
 }
 
-fn ends(s: &[char], len: usize, suffix: &str) -> bool {
-    let suffix: Vec<char> = suffix.chars().collect();
-    len >= suffix.len()
-        && s.get(len.saturating_sub(suffix.len())..len)
-            .is_some_and(|tail| tail == suffix.as_slice())
+/// A suffix rule: a word longer than the bound ending in the suffix takes the replacement.
+type Rule = (usize, &'static str, &'static str);
+
+/// Definite articles (`removeArticle`).
+const ARTICLES: &[Rule] = &[
+    (6, "ият", ""),
+    (5, "ът", ""),
+    (5, "то", ""),
+    (5, "те", ""),
+    (5, "та", ""),
+    (5, "ия", ""),
+    (4, "ят", ""),
+];
+
+/// Plurals of long words (`removePlural`, its first rules).
+const PLURALS: &[Rule] = &[
+    (6, "овци", "о"),
+    (6, "ове", ""),
+    (6, "еве", "й"),
+    (5, "ища", ""),
+    (5, "та", ""),
+    (5, "ци", "к"),
+    (5, "зи", "г"),
+];
+
+/// Plurals of shorter words (`removePlural`, its last rules).
+const SHORT_PLURALS: &[Rule] = &[(4, "си", "х"), (4, "и", "")];
+
+/// Applies the first rule of `rules` that matches, if any.
+fn apply(s: &mut Vec<char>, rules: &[Rule]) {
+    let _matched = first_rule(s, rules);
 }
 
-fn set(s: &mut [char], index: usize, c: char) {
-    if let Some(slot) = s.get_mut(index) {
-        *slot = c;
-    }
+/// Applies the first rule of `rules` that matches; whether one did.
+fn first_rule(s: &mut Vec<char>, rules: &[Rule]) -> bool {
+    rules.iter().any(|&(bound, suffix, replacement)| {
+        let suffix: Vec<char> = suffix.chars().collect();
+        let keep = s.len().saturating_sub(suffix.len());
+        let matched = s.len() > bound && s.get(keep..) == Some(suffix.as_slice());
+        if matched {
+            s.truncate(keep);
+            s.extend(replacement.chars());
+        }
+        matched
+    })
 }
 
-fn bulgarian_len(s: &mut [char]) -> usize {
-    let mut len = s.len();
-    if len < 4 {
-        return len;
+/// `е?и` at the end of a word of more than five letters becomes `я?` (`removePlural`); whether
+/// it did.
+fn soft_plural(s: &mut Vec<char>) -> bool {
+    let [.., 'е', middle, 'и'] = s.as_slice() else {
+        return false;
+    };
+    let middle = *middle;
+    if s.len() <= 5 {
+        return false;
     }
-    if len > 5 && ends(s, len, "ища") {
-        return len.saturating_sub(3);
-    }
-    len = remove_article(s, len);
-    len = remove_plural(s, len);
-    if len > 3 {
-        if ends(s, len, "я") {
-            len = len.saturating_sub(1);
-        }
-        if ends(s, len, "а") || ends(s, len, "о") || ends(s, len, "е") {
-            len = len.saturating_sub(1);
-        }
-    }
-    if len > 4 && ends(s, len, "ен") {
-        set(s, len.saturating_sub(2), 'н');
-        len = len.saturating_sub(1);
-    }
-    if len > 5 && s.get(len.saturating_sub(2)) == Some(&'ъ') {
-        if let Some(&last) = s.get(len.saturating_sub(1)) {
-            set(s, len.saturating_sub(2), last);
-        }
-        len = len.saturating_sub(1);
-    }
-    len
+    s.truncate(s.len().saturating_sub(3));
+    s.extend(['я', middle]);
+    true
 }
 
-fn remove_article(s: &[char], len: usize) -> usize {
-    if len > 6 && ends(s, len, "ият") {
-        return len.saturating_sub(3);
-    }
-    if len > 5
-        && ["ът", "то", "те", "та", "ия"]
-            .iter()
-            .any(|a| ends(s, len, a))
+/// `ъ?` at the end of a word of more than five letters becomes `?`.
+fn hard_sign(s: &mut Vec<char>) {
+    if let [.., 'ъ', last] = s.as_slice()
+        && s.len() > 5
     {
-        return len.saturating_sub(2);
+        let last = *last;
+        s.truncate(s.len().saturating_sub(2));
+        s.push(last);
     }
-    if len > 4 && ends(s, len, "ят") {
-        return len.saturating_sub(2);
-    }
-    len
-}
-
-fn remove_plural(s: &mut [char], len: usize) -> usize {
-    if len > 6 {
-        if ends(s, len, "овци") || ends(s, len, "ове") {
-            return len.saturating_sub(3);
-        }
-        if ends(s, len, "еве") {
-            set(s, len.saturating_sub(3), 'й');
-            return len.saturating_sub(2);
-        }
-    }
-    if len > 5 {
-        if ends(s, len, "ища") {
-            return len.saturating_sub(3);
-        }
-        if ends(s, len, "та") {
-            return len.saturating_sub(2);
-        }
-        if ends(s, len, "ци") {
-            set(s, len.saturating_sub(2), 'к');
-            return len.saturating_sub(1);
-        }
-        if ends(s, len, "зи") {
-            set(s, len.saturating_sub(2), 'г');
-            return len.saturating_sub(1);
-        }
-        if s.get(len.saturating_sub(3)) == Some(&'е') && s.get(len.saturating_sub(1)) == Some(&'и')
-        {
-            set(s, len.saturating_sub(3), 'я');
-            return len.saturating_sub(1);
-        }
-    }
-    if len > 4 {
-        if ends(s, len, "си") {
-            set(s, len.saturating_sub(2), 'х');
-            return len.saturating_sub(1);
-        }
-        if ends(s, len, "и") {
-            return len.saturating_sub(1);
-        }
-    }
-    len
 }
 
 #[cfg(test)]
