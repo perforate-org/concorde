@@ -509,8 +509,6 @@ impl WordAnalyzer {
             // A lemma table comes with `with_lemmas`.
             Stemming::None | Stemming::Lemmas(_) => None,
             Stemming::Snowball => language.stemmer(),
-            // Snowball has no Hebrew stemmer: Gleaph's `LANGUAGE hebrew` is concorde-stem's.
-            Stemming::Snowball3 if language.code() == "he" => Some(Stemmer::Hebrew),
             Stemming::Snowball3 => language.snowball3().map(Stemmer::Snowball3),
             Stemming::Truncate(n) => Some(Stemmer::Truncate(usize::from(n))),
         };
@@ -930,10 +928,8 @@ mod tests {
 
     #[test]
     fn hebrew_sheds_proclitics_and_plurals() {
-        for stemming in [Stemming::Snowball, Stemming::Snowball3] {
-            let stemmed = WordOptions::plain().with_stemming(stemming);
-            assert_eq!(analyze("he", stemmed, "והספרים ספר"), ["ספר", "ספר"]);
-        }
+        let stemmed = WordOptions::plain().with_stemming(Stemming::Snowball);
+        assert_eq!(analyze("he", stemmed, "והספרים ספר"), ["ספר", "ספר"]);
     }
 
     #[test]

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
@@ -48,16 +49,37 @@ def rows(paths: list[Path], columns: list[str] | None = None) -> Iterator[dict]:
             yield from batch.to_pylist()
 
 
-def mteb_triple(repo: str, corpus: str, queries: str, qrels: str, split: str, cache: Path, qrels_repo: str | None = None):
+@dataclass(frozen=True)
+class Target:
+    """Where one dataset goes: its directory name, the output root and the download cache."""
+
+    name: str
+    out_root: Path
+    cache: Path
+
+
+@dataclass(frozen=True)
+class Mteb:
+    """An MTEB-style parquet repo: the path prefixes of its corpus, queries and qrels files."""
+
+    repo: str
+    split: str
+    corpus: str
+    queries: str
+    qrels: str
+    qrels_repo: str | None = None
+
+
+def mteb_triple(source: Mteb, cache: Path):
     """Queries, qrels and a corpus stream from an MTEB-style parquet repo."""
-    get = lambda r, prefix: [fetch(r, f, cache) for f in files(r, prefix, split)]  # noqa: E731
-    qs = {str(r.get("id", r.get("_id"))): r["text"] for r in rows(get(repo, queries))}
+    get = lambda r, prefix: [fetch(r, f, cache) for f in files(r, prefix, source.split)]  # noqa: E731
+    qs = {str(r.get("id", r.get("_id"))): r["text"] for r in rows(get(source.repo, source.queries))}
     qrel: dict[str, dict[str, int]] = {}
-    for r in rows(get(qrels_repo or repo, qrels)):
+    for r in rows(get(source.qrels_repo or source.repo, source.qrels)):
         q = str(r.get("query-id", r.get("qid")))
         d = str(r.get("corpus-id", r.get("pid")))
         qrel.setdefault(q, {})[d] = int(r.get("score", 1))
-    corpus_paths = get(repo, corpus)
+    corpus_paths = get(source.repo, source.corpus)
 
     def docs() -> Iterator[dict]:
         for r in rows(corpus_paths):
@@ -66,15 +88,16 @@ def mteb_triple(repo: str, corpus: str, queries: str, qrels: str, split: str, ca
     return qs, qrel, docs()
 
 
-def write(name: str, out_root: Path, qs, qrel, docs, source: str, split: str) -> None:
+def write(target: Target, triple, source: str, split: str) -> None:
+    qs, qrel, docs = triple
     s = Subset(qs, qrel, MAX_QUERIES, SEED)
     kept = s.select(docs, MAX_DOCS, SEED)
-    s.write(out_root / name, kept, {"source": source, "split": split, "max_docs": MAX_DOCS, "max_queries": MAX_QUERIES, "seed": SEED})
+    s.write(target.out_root / target.name, kept, {"source": source, "split": split, "max_docs": MAX_DOCS, "max_queries": MAX_QUERIES, "seed": SEED})
 
 
-def belebele(lang: str, name: str, out_root: Path, cache: Path) -> None:
+def belebele(lang: str, target: Target) -> None:
     """MTEB BelebeleRetrieval, monolingual: questions retrieve their FLORES passage."""
-    path = fetch("mteb/belebele", f"data/{lang}.jsonl", cache)
+    path = fetch("mteb/belebele", f"data/{lang}.jsonl", target.cache)
     passages: dict[str, str] = {}
     qs: dict[str, str] = {}
     qrel: dict[str, dict[str, int]] = {}
@@ -89,20 +112,23 @@ def belebele(lang: str, name: str, out_root: Path, cache: Path) -> None:
             qs[qid] = r["question"]
             qrel[qid] = {pid: 1}
     docs = ({"_id": pid, "title": "", "text": p} for p, pid in passages.items())
-    write(name, out_root, qs, qrel, docs, f"mteb/belebele {lang}-{lang} (BelebeleRetrieval form: question -> flores_passage)", "test")
+    write(target, (qs, qrel, docs), f"mteb/belebele {lang}-{lang} (BelebeleRetrieval form: question -> flores_passage)", "test")
 
 
-def mlqa(pair: str, name: str, out_root: Path, cache: Path) -> None:
-    write(name, out_root, *mteb_triple("mteb/MLQARetrieval", f"{pair}-corpus/", f"{pair}-queries/", f"{pair}-qrels/", "test", cache), f"mteb/MLQARetrieval {pair}", "test")
+def mlqa(pair: str, target: Target) -> None:
+    source = Mteb("mteb/MLQARetrieval", "test", f"{pair}-corpus/", f"{pair}-queries/", f"{pair}-qrels/")
+    write(target, mteb_triple(source, target.cache), f"mteb/MLQARetrieval {pair}", "test")
 
 
-def cmteb(task: str, name: str, out_root: Path, cache: Path) -> None:
+def cmteb(task: str, target: Target) -> None:
     repo = f"C-MTEB/{task}"
-    write(name, out_root, *mteb_triple(repo, "data/corpus", "data/queries", "data/", "dev", cache, qrels_repo=f"{repo}-qrels"), f"{repo} + {repo}-qrels", "dev")
+    source = Mteb(repo, "dev", "data/corpus", "data/queries", "data/", qrels_repo=f"{repo}-qrels")
+    write(target, mteb_triple(source, target.cache), f"{repo} + {repo}-qrels", "dev")
 
 
-def plain(repo: str, split: str, name: str, out_root: Path, cache: Path, prefix: str = "") -> None:
-    write(name, out_root, *mteb_triple(repo, f"{prefix}corpus/", f"{prefix}queries/", f"{prefix}qrels/", split, cache), repo + (f" {prefix.rstrip('-')}" if prefix else ""), split)
+def plain(repo: str, split: str, target: Target, prefix: str = "") -> None:
+    source = Mteb(repo, split, f"{prefix}corpus/", f"{prefix}queries/", f"{prefix}qrels/")
+    write(target, mteb_triple(source, target.cache), repo + (f" {prefix.rstrip('-')}" if prefix else ""), split)
 
 
 def jsonl_rows(path: Path) -> Iterator[dict]:
@@ -112,34 +138,35 @@ def jsonl_rows(path: Path) -> Iterator[dict]:
                 yield json.loads(line)
 
 
-def beir_he(task: str, name: str, out_root: Path, cache: Path) -> None:
+def beir_he(task: str, target: Target) -> None:
     """biunlp/beir-he-TASK: BEIR translated to Hebrew (Hebrew fields only; *_en dropped)."""
     repo = f"biunlp/beir-he-{task}"
+    cache = target.cache
     qs = {str(r["_id"]): r["text"] for r in jsonl_rows(fetch(repo, "queries.jsonl", cache))}
     qrel: dict[str, dict[str, int]] = {}
     for r in jsonl_rows(fetch(repo, "qrels/test.jsonl", cache)):
         qrel.setdefault(str(r["query-id"]), {})[str(r["corpus-id"])] = int(r["score"])
     corpus = fetch(repo, "corpus.jsonl", cache)
     docs = ({"_id": str(r["_id"]), "title": r.get("title") or "", "text": r["text"]} for r in jsonl_rows(corpus))
-    write(name, out_root, qs, qrel, docs, repo, "test")
+    write(target, (qs, qrel, docs), repo, "test")
 
 
 JOBS = {
-    "scifact-he": lambda o, c: beir_he("scifact", "scifact-he", o, c),
-    "nfcorpus-he": lambda o, c: beir_he("nfcorpus", "nfcorpus-he", o, c),
-    "fiqa-he": lambda o, c: beir_he("fiqa", "fiqa-he", o, c),
-    "arguana-he": lambda o, c: beir_he("arguana", "arguana-he", o, c),
-    "belebele-he": lambda o, c: belebele("heb_Hebr", "belebele-he", o, c),
-    "belebele-vi": lambda o, c: belebele("vie_Latn", "belebele-vi", o, c),
-    "belebele-zh": lambda o, c: belebele("zho_Hans", "belebele-zh", o, c),
-    "mlqa-vi": lambda o, c: mlqa("vie-vie", "mlqa-vi", o, c),
-    "mlqa-zh": lambda o, c: mlqa("zho-zho", "mlqa-zh", o, c),
-    "mkqa-he": lambda o, c: plain("mteb/MKQARetrieval", "train", "mkqa-he", o, c, prefix="he-"),
-    "cmedqa-zh": lambda o, c: cmteb("CmedqaRetrieval", "cmedqa-zh", o, c),
-    "mmarco-zh": lambda o, c: cmteb("MMarcoRetrieval", "mmarco-zh", o, c),
-    "t2-zh": lambda o, c: cmteb("T2Retrieval", "t2-zh", o, c),
-    "zaclegal-vi": lambda o, c: plain("GreenNode/zalo-ai-legal-text-retrieval-vn", "test", "zaclegal-vi", o, c),
-    "viequad-vi": lambda o, c: plain("mteb/VieQuADRetrieval", "validation", "viequad-vi", o, c),
+    "scifact-he": lambda t: beir_he("scifact", t),
+    "nfcorpus-he": lambda t: beir_he("nfcorpus", t),
+    "fiqa-he": lambda t: beir_he("fiqa", t),
+    "arguana-he": lambda t: beir_he("arguana", t),
+    "belebele-he": lambda t: belebele("heb_Hebr", t),
+    "belebele-vi": lambda t: belebele("vie_Latn", t),
+    "belebele-zh": lambda t: belebele("zho_Hans", t),
+    "mlqa-vi": lambda t: mlqa("vie-vie", t),
+    "mlqa-zh": lambda t: mlqa("zho-zho", t),
+    "mkqa-he": lambda t: plain("mteb/MKQARetrieval", "train", t, prefix="he-"),
+    "cmedqa-zh": lambda t: cmteb("CmedqaRetrieval", t),
+    "mmarco-zh": lambda t: cmteb("MMarcoRetrieval", t),
+    "t2-zh": lambda t: cmteb("T2Retrieval", t),
+    "zaclegal-vi": lambda t: plain("GreenNode/zalo-ai-legal-text-retrieval-vn", "test", t),
+    "viequad-vi": lambda t: plain("mteb/VieQuADRetrieval", "validation", t),
 }
 
 
@@ -151,7 +178,7 @@ def main() -> None:
     cache = args.out / ".cache" / "hf"
     for name in args.only.split(",") if args.only else JOBS:
         log(f"== {name}")
-        JOBS[name](args.out, cache)
+        JOBS[name](Target(name, args.out, cache))
 
 
 if __name__ == "__main__":
