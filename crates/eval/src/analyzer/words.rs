@@ -56,9 +56,56 @@ impl Language {
             "sv" => Algorithm::Swedish,
             "ta" => Algorithm::Tamil,
             "tr" => Algorithm::Turkish,
-            _ => return None,
+            _ => return self.snowball3().map(Stemmer::Snowball3),
         };
         Some(Stemmer::Ported(rust_stemmers::Stemmer::create(algorithm)))
+    }
+
+    /// The language's stemmer from Snowball 3.2 (`snowball_stemmers_rs`), which has the
+    /// algorithms `rust-stemmers` lacks (Polish, Czech, Ukrainian, Serbian, ...) and newer
+    /// versions of the ones it has.
+    fn snowball3(&self) -> Option<snowball_stemmers_rs::Stemmer> {
+        use snowball_stemmers_rs::Algorithm;
+        let algorithm = match self.code.as_str() {
+            "ar" => Algorithm::Arabic,
+            "hy" => Algorithm::Armenian,
+            "eu" => Algorithm::Basque,
+            "ca" => Algorithm::Catalan,
+            "cs" => Algorithm::Czech,
+            "da" => Algorithm::Danish,
+            "nl" => Algorithm::Dutch,
+            "en" => Algorithm::English,
+            "eo" => Algorithm::Esperanto,
+            "et" => Algorithm::Estonian,
+            "fi" => Algorithm::Finnish,
+            "fr" => Algorithm::French,
+            "de" => Algorithm::German,
+            "el" => Algorithm::Greek,
+            "hi" => Algorithm::Hindi,
+            "hu" => Algorithm::Hungarian,
+            "id" => Algorithm::Indonesian,
+            "ga" => Algorithm::Irish,
+            "it" => Algorithm::Italian,
+            "lt" => Algorithm::Lithuanian,
+            "ne" => Algorithm::Nepali,
+            "no" => Algorithm::Norwegian,
+            "fa" => Algorithm::Persian,
+            "pl" => Algorithm::Polish,
+            "pt" => Algorithm::Portuguese,
+            "ro" => Algorithm::Romanian,
+            "ru" => Algorithm::Russian,
+            // Snowball's Serbian reads Latin and Cyrillic, and serves Croatian and Bosnian too.
+            "sr" | "hr" | "bs" => Algorithm::Serbian,
+            "st" => Algorithm::Sesotho,
+            "es" => Algorithm::Spanish,
+            "sv" => Algorithm::Swedish,
+            "ta" => Algorithm::Tamil,
+            "tr" => Algorithm::Turkish,
+            "uk" => Algorithm::Ukrainian,
+            "yi" => Algorithm::Yiddish,
+            _ => return None,
+        };
+        Some(snowball_stemmers_rs::Stemmer::create(algorithm))
     }
 
     /// The articles and other short words the language elides before a vowel (`l'homme`,
@@ -84,17 +131,29 @@ impl Language {
     }
 }
 
-/// A Snowball stemmer: from `rust-stemmers`, or one it lacks from `concorde-stem`.
+/// A Snowball stemmer: from `rust-stemmers`, Indonesian from `concorde-stem`, the rest from
+/// Snowball 3.2 (`snowball_stemmers_rs`).
 enum Stemmer {
     Ported(rust_stemmers::Stemmer),
+    Snowball3(snowball_stemmers_rs::Stemmer),
     Indonesian,
+    /// The first `n` characters: no language's stemmer, a probe of how much conflating
+    /// inflections could win where no stemmer exists yet.
+    Truncate(usize),
 }
 
 impl Stemmer {
     fn stem<'a>(&self, word: &'a str) -> std::borrow::Cow<'a, str> {
         match self {
             Self::Ported(stemmer) => stemmer.stem(word),
+            Self::Snowball3(stemmer) => stemmer.stem(word),
             Self::Indonesian => concorde_stem::indonesian(word),
+            Self::Truncate(n) => std::borrow::Cow::Borrowed(
+                word.char_indices()
+                    .nth(*n)
+                    .and_then(|(end, _)| word.get(..end))
+                    .unwrap_or(word),
+            ),
         }
     }
 }
@@ -108,6 +167,26 @@ pub enum Stemming {
     /// The language's Snowball stemmer (Porter2 for English); none when Snowball has no
     /// stemmer for it.
     Snowball,
+    /// Snowball 3.2's stemmer for every language it has, also where `rust-stemmers` has an
+    /// older version: compares the two.
+    Snowball3,
+    /// Every word cut to its first `n` characters, whatever the language: a probe of what a
+    /// stemmer could win for a language without one, not a production analyzer.
+    Truncate(u8),
+}
+
+impl Stemming {
+    /// The modifier naming it in an analyzer's name (`+snowball`), empty for none.
+    const fn modifier(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Snowball => "+snowball",
+            Self::Snowball3 => "+snowball3",
+            Self::Truncate(4) => "+trunc4",
+            Self::Truncate(5) => "+trunc5",
+            Self::Truncate(_) => "+trunc6",
+        }
+    }
 }
 
 /// Which forms of a stemmed word a [`WordAnalyzer`] emits.
@@ -122,6 +201,17 @@ pub enum Forms {
     /// The stem, and the surface behind a prefix as a term of its own, as if in a second field
     /// whose scores add.
     StemAndSurfaceField,
+}
+
+impl Forms {
+    /// The modifier naming it after a stemming one, empty for the stem only.
+    const fn modifier(self) -> &'static str {
+        match self {
+            Self::Stem => "",
+            Self::SurfaceAndStem => "+dual",
+            Self::StemAndSurfaceField => "+surface",
+        }
+    }
 }
 
 /// Whether diacritics are folded away (`café` → `cafe`).
@@ -291,17 +381,15 @@ impl WordOptions {
 
     /// The modifiers of the analyzer's name, `+snowball+surface` say.
     fn suffix(self) -> String {
-        let stemming = match self.stemming {
-            Stemming::None => [""; 2],
-            Stemming::Snowball => [
-                "+snowball",
-                match self.forms {
-                    Forms::Stem => "",
-                    Forms::SurfaceAndStem => "+dual",
-                    Forms::StemAndSurfaceField => "+surface",
-                },
-            ],
-        };
+        let stemming = [
+            self.stemming.modifier(),
+            match self.stemming {
+                Stemming::None => "",
+                Stemming::Snowball | Stemming::Snowball3 | Stemming::Truncate(_) => {
+                    self.forms.modifier()
+                }
+            },
+        ];
         let fold = match self.diacritics {
             Diacritics::Keep => "",
             Diacritics::Fold => "+fold",
@@ -379,6 +467,8 @@ impl WordAnalyzer {
         let stemmer = match options.stemming {
             Stemming::None => None,
             Stemming::Snowball => language.stemmer(),
+            Stemming::Snowball3 => language.snowball3().map(Stemmer::Snowball3),
+            Stemming::Truncate(n) => Some(Stemmer::Truncate(usize::from(n))),
         };
         let stops = match options.stop_words {
             StopWords::Keep => HashSet::new(),
@@ -727,6 +817,36 @@ mod tests {
         );
         // No Snowball stemmer for Korean: words stay as they are.
         assert_eq!(analyze("ko", stemmed, "running"), ["running"]);
+    }
+
+    #[test]
+    fn snowball3_stems_languages_rust_stemmers_lacks() {
+        let stemmed = WordOptions::plain().with_stemming(Stemming::Snowball);
+        for (language, text) in [
+            ("pl", "książkami książka"),
+            ("cs", "knihami kniha"),
+            ("uk", "книгами книга"),
+            ("hr", "knjigama knjiga"),
+            ("lt", "knygomis knyga"),
+            ("et", "raamatutega raamat"),
+        ] {
+            let stems = analyze(language, stemmed, text);
+            assert_eq!(stems.len(), 2, "{language}");
+            assert_eq!(stems.first(), stems.get(1), "{language}: {stems:?}");
+        }
+    }
+
+    #[test]
+    fn truncation_cuts_characters_in_every_language() {
+        let cut = WordOptions::plain().with_stemming(Stemming::Truncate(5));
+        assert_eq!(analyze("pl", cut, "kotami kot"), ["kotam", "kot"]);
+        // Characters, not bytes: Devanagari vowel signs count as characters.
+        assert_eq!(analyze("hi", cut, "किताबें"), ["किताब"]);
+        let named = WordAnalyzer::new(
+            Language::new("pl"),
+            cut.with_forms(Forms::StemAndSurfaceField),
+        );
+        assert_eq!(named.name(), "words+trunc5+surface");
     }
 
     #[test]

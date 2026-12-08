@@ -22,6 +22,10 @@ Wikipedia passages, MLDR test questions over long Wikipedia articles; both subse
     mldr-LANG     LANG in ar de en es fr hi it ko pt ru th zh (mldr-en: ~1 GB download)
     miracl-LANG   LANG in ar bn de en es fa fi fr hi id ko ru sw te th yo zh (reads the
                   whole corpus to find the judged passages: large for de, en, es, fr, ru)
+    webfaq-LANG   LANG in the 49 languages of WEBFAQ below: FAQ questions over the answers
+                  of web pages (MTEB WebFAQRetrieval test split), one judged answer per
+                  question, the same shape in every language. Needs pyarrow (parquet):
+                  `uv run --with pyarrow fetch_datasets.py ...`
 
 A subset keeps every document judged for the kept queries plus a seeded uniform sample of the
 rest, up to --max-docs. Judged documents make up a larger share of a subset than of the full
@@ -35,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import json
 import urllib.error
 import zipfile
 from pathlib import Path
@@ -56,8 +61,19 @@ BEIR = {
 }
 MLDR = ["ar", "de", "en", "es", "fr", "hi", "it", "ja", "ko", "pt", "ru", "th", "zh"]
 MIRACL = ["ar", "bn", "de", "en", "es", "fa", "fi", "fr", "hi", "id", "ja", "ko", "ru", "sw", "te", "th", "yo", "zh"]
+# ISO 639-1 (the suffix concorde-eval reads the language from) -> WebFAQ's ISO 639-3 directory.
+WEBFAQ = {
+    "ar": "ara", "az": "aze", "bn": "ben", "bg": "bul", "ca": "cat", "cs": "ces", "da": "dan",
+    "de": "deu", "el": "ell", "en": "eng", "et": "est", "fa": "fas", "fi": "fin", "fr": "fra",
+    "he": "heb", "hi": "hin", "hr": "hrv", "hu": "hun", "id": "ind", "is": "isl", "it": "ita",
+    "ja": "jpn", "ka": "kat", "kk": "kaz", "ko": "kor", "lv": "lav", "lt": "lit", "mr": "mar",
+    "ms": "msa", "nl": "nld", "no": "nor", "pl": "pol", "pt": "por", "ro": "ron", "ru": "rus",
+    "sk": "slk", "sl": "slv", "es": "spa", "sq": "sqi", "sr": "srp", "sv": "swe", "tl": "tgl",
+    "th": "tha", "tr": "tur", "uk": "ukr", "ur": "urd", "uz": "uzb", "vi": "vie", "zh": "zho",
+}
+WEBFAQ_REPO = "mteb/WebFAQRetrieval"
 DEFAULT = [*BEIR, "miracl-ja", "mldr-ja"]
-OPT_IN = [f"mldr-{lang}" for lang in MLDR if lang != "ja"] + [f"miracl-{lang}" for lang in MIRACL if lang != "ja"]
+OPT_IN = [f"mldr-{lang}" for lang in MLDR if lang != "ja"] + [f"miracl-{lang}" for lang in MIRACL if lang != "ja"] + [f"webfaq-{lang}" for lang in WEBFAQ]
 
 
 def fetch_beir(name: str, out: Path, cache: Path, args: argparse.Namespace) -> None:
@@ -142,6 +158,35 @@ def fetch_mldr(lang: str, out: Path, cache: Path, args: argparse.Namespace) -> N
     s.write(out, docs, {"source": f"Shitao/MLDR {base}", "split": "test", "max_docs": max_docs, "max_queries": args.max_queries, "seed": args.seed})
 
 
+def parquet_rows(config: str, cache: Path) -> Iterator[dict]:
+    """The rows of every test parquet file of one WebFAQ config (`vie-corpus`, ...)."""
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as error:
+        raise SystemExit("webfaq-* needs pyarrow: uv run --with pyarrow fetch_datasets.py ...") from error
+    listing = download(f"https://huggingface.co/api/datasets/{WEBFAQ_REPO}/tree/main/{config}", cache)
+    paths = sorted(entry["path"] for entry in json.loads(listing.read_text(encoding="utf-8")) if entry["path"].endswith(".parquet"))
+    for path in paths:
+        table = pq.read_table(download(HF_URL.format(repo=WEBFAQ_REPO, path=path), cache))
+        yield from table.to_pylist()
+
+
+def fetch_webfaq(lang: str, out: Path, cache: Path, args: argparse.Namespace) -> None:
+    code = WEBFAQ[lang]
+    queries = {str(row.get("_id", row.get("id"))): row["text"] for row in parquet_rows(f"{code}-queries", cache)}
+    qrels: dict[str, dict[str, int]] = {}
+    for row in parquet_rows(f"{code}-qrels", cache):
+        qrels.setdefault(str(row["query-id"]), {})[str(row["corpus-id"])] = int(row["score"])
+
+    def corpus() -> Iterator[dict]:
+        for row in parquet_rows(f"{code}-corpus", cache):
+            yield {"_id": str(row.get("_id", row.get("id"))), "title": row.get("title") or "", "text": row["text"]}
+
+    s = Subset(queries, qrels, args.max_queries, args.seed)
+    docs = s.select(corpus(), args.max_docs, args.seed)
+    s.write(out, docs, {"source": f"{WEBFAQ_REPO} {code}", "split": "test", "max_docs": args.max_docs, "max_queries": args.max_queries, "seed": args.seed})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out", type=Path)
@@ -159,6 +204,8 @@ def main() -> None:
             fetch_beir(name, out, cache, args)
         elif name.startswith("miracl-") and name.removeprefix("miracl-") in MIRACL:
             fetch_miracl(name.removeprefix("miracl-"), out, cache, args)
+        elif name.startswith("webfaq-") and name.removeprefix("webfaq-") in WEBFAQ:
+            fetch_webfaq(name.removeprefix("webfaq-"), out, cache, args)
         elif name.startswith("mldr-") and name.removeprefix("mldr-") in MLDR:
             fetch_mldr(name.removeprefix("mldr-"), out, cache, args)
         else:

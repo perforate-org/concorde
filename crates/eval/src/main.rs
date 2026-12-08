@@ -21,8 +21,12 @@
 //!   terms;
 //! - `words` and its modifiers: UAX #29 words in every script, numbers whole, CJK bigrams and
 //!   grapheme bigrams for Thai, Lao, Khmer and Myanmar. `+snowball` stems with the dataset
-//!   language's Snowball stemmer (Indonesian from `concorde-stem`), emitting the stem only, `+dual` the surface and the stem as
-//!   the same kind of term, `+surface` the surface as a term of its own; `+fold` drops
+//!   language's Snowball stemmer (Indonesian from `concorde-stem`; Polish, Czech, Ukrainian,
+//!   Serbian and the others `rust-stemmers` lacks from Snowball 3.2), emitting the stem only, `+dual` the surface and the stem as
+//!   the same kind of term, `+surface` the surface as a term of its own; `+snowball3` takes every
+//!   stemmer from Snowball 3.2, to compare with `rust-stemmers`' older ones; `+trunc4`, `+trunc5`
+//!   and `+trunc6` instead cut every word to its first 4, 5 or 6 characters, a probe of what a
+//!   stemmer could win for a language without one; `+fold` drops
 //!   diacritics, `+stop` the language's Snowball stop list, `+elision` the elided article in
 //!   front of a French or Italian word (`l'homme` → `homme`, as Lucene does), `+hangul` cuts Hangul into syllable bigrams.
 //!   `+kodic` analyzes Hangul words with the compiled mecab-ko-dic in `--kodic DIR`
@@ -58,7 +62,7 @@ use concorde_eval::{
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]][+zhdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--zhdic DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] [--expand exact,fuzzy,prefix] [--perturb none,typo,truncate] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball|+snowball3|+trunc4|+trunc5|+trunc6[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]][+zhdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--zhdic DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] [--expand exact,fuzzy,prefix] [--perturb none,typo,truncate] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -221,6 +225,10 @@ fn words(rest: &str) -> Result<WordOptions, String> {
         options = match modifier {
             "fold" => options.with_diacritics(Diacritics::Fold),
             "snowball" => options.with_stemming(Stemming::Snowball),
+            "snowball3" => options.with_stemming(Stemming::Snowball3),
+            "trunc4" => options.with_stemming(Stemming::Truncate(4)),
+            "trunc5" => options.with_stemming(Stemming::Truncate(5)),
+            "trunc6" => options.with_stemming(Stemming::Truncate(6)),
             "dual" => options.with_forms(Forms::SurfaceAndStem),
             "surface" => options.with_forms(Forms::StemAndSurfaceField),
             "stop" => options.with_stop_words(StopWords::Drop),
@@ -524,6 +532,12 @@ mod tests {
             .collect();
         assert_eq!(names, ["words", "words+snowball+surface+hangul"]);
         assert!(analyzers("words+porter").is_err());
+        let probe = analyzers("words+trunc4,words+trunc6+surface").unwrap();
+        let probe: Vec<String> = probe
+            .iter()
+            .map(|choice| open(*choice, &NONE, "pl").unwrap().name())
+            .collect();
+        assert_eq!(probe, ["words+trunc4", "words+trunc6+surface"]);
         assert!(analyzers("words+bigram").is_err());
         let korean = analyzers("words+kodic+bigram").unwrap();
         assert!(matches!(
