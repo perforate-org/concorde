@@ -12,7 +12,7 @@ mod expand;
 mod fuzzy;
 mod phrase;
 
-pub use expand::{Expansions, Fuzzy, Word, WordQuery};
+pub use expand::{Expansions, Fuzzy, Share, Word, WordQuery};
 pub use fuzzy::Edits;
 
 pub use phrase::{Phrase, PhraseError, PhraseQuery, search_phrase};
@@ -149,8 +149,9 @@ pub fn search_words<S: Source>(
     if k == 0 {
         return Ok(Vec::new());
     }
-    let bm25 = Bm25::new(params_for(spec, params), collection(views, field));
-    let (found_terms, weights) = expand::resolve(views, field, query, &bm25)?;
+    let stats = collection(views, field);
+    let bm25 = Bm25::new(params_for(spec, params), stats);
+    let (found_terms, weights) = expand::resolve(views, field, query, (&bm25, stats.docs()))?;
     let query = Query {
         field,
         weights,
