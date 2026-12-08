@@ -175,6 +175,20 @@ pub enum Stemming {
     Truncate(u8),
 }
 
+impl Stemming {
+    /// The modifier naming it in an analyzer's name (`+snowball`), empty for none.
+    const fn modifier(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Snowball => "+snowball",
+            Self::Snowball3 => "+snowball3",
+            Self::Truncate(4) => "+trunc4",
+            Self::Truncate(5) => "+trunc5",
+            Self::Truncate(_) => "+trunc6",
+        }
+    }
+}
+
 /// Which forms of a stemmed word a [`WordAnalyzer`] emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -187,6 +201,17 @@ pub enum Forms {
     /// The stem, and the surface behind a prefix as a term of its own, as if in a second field
     /// whose scores add.
     StemAndSurfaceField,
+}
+
+impl Forms {
+    /// The modifier naming it after a stemming one, empty for the stem only.
+    const fn modifier(self) -> &'static str {
+        match self {
+            Self::Stem => "",
+            Self::SurfaceAndStem => "+dual",
+            Self::StemAndSurfaceField => "+surface",
+        }
+    }
 }
 
 /// Whether diacritics are folded away (`café` → `cafe`).
@@ -356,37 +381,15 @@ impl WordOptions {
 
     /// The modifiers of the analyzer's name, `+snowball+surface` say.
     fn suffix(self) -> String {
-        let stemming = match self.stemming {
-            Stemming::None => [""; 2],
-            Stemming::Snowball => [
-                "+snowball",
-                match self.forms {
-                    Forms::Stem => "",
-                    Forms::SurfaceAndStem => "+dual",
-                    Forms::StemAndSurfaceField => "+surface",
-                },
-            ],
-            Stemming::Snowball3 => [
-                "+snowball3",
-                match self.forms {
-                    Forms::Stem => "",
-                    Forms::SurfaceAndStem => "+dual",
-                    Forms::StemAndSurfaceField => "+surface",
-                },
-            ],
-            Stemming::Truncate(n) => [
-                match n {
-                    4 => "+trunc4",
-                    5 => "+trunc5",
-                    _ => "+trunc6",
-                },
-                match self.forms {
-                    Forms::Stem => "",
-                    Forms::SurfaceAndStem => "+dual",
-                    Forms::StemAndSurfaceField => "+surface",
-                },
-            ],
-        };
+        let stemming = [
+            self.stemming.modifier(),
+            match self.stemming {
+                Stemming::None => "",
+                Stemming::Snowball | Stemming::Snowball3 | Stemming::Truncate(_) => {
+                    self.forms.modifier()
+                }
+            },
+        ];
         let fold = match self.diacritics {
             Diacritics::Keep => "",
             Diacritics::Fold => "+fold",
