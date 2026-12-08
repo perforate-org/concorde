@@ -21,7 +21,7 @@
 //!   terms;
 //! - `words` and its modifiers: UAX #29 words in every script, numbers whole, CJK bigrams and
 //!   grapheme bigrams for Thai, Lao, Khmer and Myanmar. `+snowball` stems with the dataset
-//!   language's Snowball stemmer, emitting the stem only, `+dual` the surface and the stem as
+//!   language's Snowball stemmer (Indonesian from `concorde-stem`), emitting the stem only, `+dual` the surface and the stem as
 //!   the same kind of term, `+surface` the surface as a term of its own; `+fold` drops
 //!   diacritics, `+stop` the language's Snowball stop list, `+elision` the elided article in
 //!   front of a French or Italian word (`l'homme` → `homme`, as Lucene does), `+hangul` cuts Hangul into syllable bigrams.

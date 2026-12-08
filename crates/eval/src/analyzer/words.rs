@@ -33,9 +33,10 @@ impl Language {
     }
 
     /// The language's Snowball stemmer, if Snowball has one.
-    fn snowball(&self) -> Option<rust_stemmers::Algorithm> {
+    fn stemmer(&self) -> Option<Stemmer> {
         use rust_stemmers::Algorithm;
-        Some(match self.code.as_str() {
+        let algorithm = match self.code.as_str() {
+            "id" => return Some(Stemmer::Indonesian),
             "ar" => Algorithm::Arabic,
             "da" => Algorithm::Danish,
             "nl" => Algorithm::Dutch,
@@ -55,7 +56,8 @@ impl Language {
             "ta" => Algorithm::Tamil,
             "tr" => Algorithm::Turkish,
             _ => return None,
-        })
+        };
+        Some(Stemmer::Ported(rust_stemmers::Stemmer::create(algorithm)))
     }
 
     /// The articles and other short words the language elides before a vowel (`l'homme`,
@@ -78,6 +80,21 @@ impl Language {
     /// none). Gleaph drops the same lists.
     fn stop_words(&self) -> &'static [&'static str] {
         stop_words::lookup(&self.code).unwrap_or_default()
+    }
+}
+
+/// A Snowball stemmer: from `rust-stemmers`, or one it lacks from `concorde-stem`.
+enum Stemmer {
+    Ported(rust_stemmers::Stemmer),
+    Indonesian,
+}
+
+impl Stemmer {
+    fn stem<'a>(&self, word: &'a str) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::Ported(stemmer) => stemmer.stem(word),
+            Self::Indonesian => concorde_stem::indonesian(word),
+        }
     }
 }
 
@@ -296,7 +313,7 @@ const SURFACE_FIELD: char = '\u{1E}';
 pub struct WordAnalyzer {
     language: Language,
     options: WordOptions,
-    stemmer: Option<rust_stemmers::Stemmer>,
+    stemmer: Option<Stemmer>,
     stops: HashSet<&'static str>,
     elided: &'static [&'static str],
     korean: Option<ScriptDictionary>,
@@ -318,7 +335,7 @@ impl WordAnalyzer {
     pub fn new(language: Language, options: WordOptions) -> Self {
         let stemmer = match options.stemming {
             Stemming::None => None,
-            Stemming::Snowball => language.snowball().map(rust_stemmers::Stemmer::create),
+            Stemming::Snowball => language.stemmer(),
         };
         let stops = match options.stop_words {
             StopWords::Keep => HashSet::new(),
@@ -575,6 +592,11 @@ mod tests {
     fn snowball_forms() {
         let stemmed = WordOptions::plain().with_stemming(Stemming::Snowball);
         assert_eq!(analyze("en", stemmed, "running studies"), ["run", "studi"]);
+        // Indonesian: Snowball's stemmer from `concorde-stem`.
+        assert_eq!(
+            analyze("id", stemmed, "pembangunan bukunya"),
+            ["bangun", "buku"]
+        );
         assert_eq!(
             analyze(
                 "en",
