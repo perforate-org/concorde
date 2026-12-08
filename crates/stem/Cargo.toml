@@ -2,9 +2,9 @@
 name = "concorde-stem"
 version.workspace = true
 edition.workspace = true
-description = "Stemmers for full-text search that Snowball's Rust ports lack: Indonesian (Snowball's algorithm, written out by hand)."
+description = "Stemmers for full-text search that Snowball's Rust ports lack: Indonesian (Snowball's algorithm, written out by hand) and a light Hebrew stemmer."
 repository = "https://github.com/perforate-org/concorde"
-keywords = ["stemmer", "indonesian", "search", "full-text", "no-std"]
+keywords = ["stemmer", "indonesian", "hebrew", "search", "full-text"]
 categories = ["text-processing", "no-std"]
 license = "MIT OR Apache-2.0"
 rust-version = "1.88"
@@ -25,3 +25,6 @@ name = "indonesian"
 
 [[test]]
 name = "public_api"
+
+[[test]]
+name = "hebrew"

@@ -41,6 +41,12 @@ and subsetting.
 | miracl-LANG (opt-in) | ar bn de en es fa fi fr hi id ko ru sw te th yo zh | Wikipedia passages (short) | questions | MIRACL dev, subset |
 | webfaq-LANG (opt-in) | 49 languages (`WEBFAQ` in the script) | answers on web pages | FAQ questions | MTEB WebFAQRetrieval test, subset; needs pyarrow |
 
+`scripts/fetch_extra.py` (needs pyarrow and huggingface_hub) adds sets for languages the table
+above covers thinly, with the same subsetting: `scifact-he`, `nfcorpus-he`, `fiqa-he`,
+`arguana-he` (BEIR translated to Hebrew, biunlp), `belebele-he`/`-vi`/`-zh` (questions over
+FLORES passages), `mlqa-vi`/`-zh`, `viequad-vi`, `zaclegal-vi` (Vietnamese law), `mkqa-he`
+(answers a few words long), and the Chinese C-MTEB sets `cmedqa-zh`, `mmarco-zh`, `t2-zh`.
+
 A subset keeps every document judged for the kept queries and a seeded uniform sample of the
 rest (`--max-docs`, default 100,000; MLDR a fifth of that; `--max-queries`, default 1,000).
 Judged documents are over-represented in a subset, so absolute scores read higher than
