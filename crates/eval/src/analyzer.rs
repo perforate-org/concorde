@@ -1,9 +1,11 @@
 //! Text to indexable units.
 
+mod lemmas;
 mod morph;
 mod script;
 mod words;
 
+pub use lemmas::Lemmas;
 pub use morph::{CjkBigrams, MorphAnalyzer, SyllableBigrams};
 pub use script::ScriptDictionary;
 pub use words::{
