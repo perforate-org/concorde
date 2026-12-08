@@ -56,9 +56,56 @@ impl Language {
             "sv" => Algorithm::Swedish,
             "ta" => Algorithm::Tamil,
             "tr" => Algorithm::Turkish,
-            _ => return None,
+            _ => return self.snowball3().map(Stemmer::Snowball3),
         };
         Some(Stemmer::Ported(rust_stemmers::Stemmer::create(algorithm)))
+    }
+
+    /// The language's stemmer from Snowball 3.2 (`snowball_stemmers_rs`), which has the
+    /// algorithms `rust-stemmers` lacks (Polish, Czech, Ukrainian, Serbian, ...) and newer
+    /// versions of the ones it has.
+    fn snowball3(&self) -> Option<snowball_stemmers_rs::Stemmer> {
+        use snowball_stemmers_rs::Algorithm;
+        let algorithm = match self.code.as_str() {
+            "ar" => Algorithm::Arabic,
+            "hy" => Algorithm::Armenian,
+            "eu" => Algorithm::Basque,
+            "ca" => Algorithm::Catalan,
+            "cs" => Algorithm::Czech,
+            "da" => Algorithm::Danish,
+            "nl" => Algorithm::Dutch,
+            "en" => Algorithm::English,
+            "eo" => Algorithm::Esperanto,
+            "et" => Algorithm::Estonian,
+            "fi" => Algorithm::Finnish,
+            "fr" => Algorithm::French,
+            "de" => Algorithm::German,
+            "el" => Algorithm::Greek,
+            "hi" => Algorithm::Hindi,
+            "hu" => Algorithm::Hungarian,
+            "id" => Algorithm::Indonesian,
+            "ga" => Algorithm::Irish,
+            "it" => Algorithm::Italian,
+            "lt" => Algorithm::Lithuanian,
+            "ne" => Algorithm::Nepali,
+            "no" => Algorithm::Norwegian,
+            "fa" => Algorithm::Persian,
+            "pl" => Algorithm::Polish,
+            "pt" => Algorithm::Portuguese,
+            "ro" => Algorithm::Romanian,
+            "ru" => Algorithm::Russian,
+            // Snowball's Serbian reads Latin and Cyrillic, and serves Croatian and Bosnian too.
+            "sr" | "hr" | "bs" => Algorithm::Serbian,
+            "st" => Algorithm::Sesotho,
+            "es" => Algorithm::Spanish,
+            "sv" => Algorithm::Swedish,
+            "ta" => Algorithm::Tamil,
+            "tr" => Algorithm::Turkish,
+            "uk" => Algorithm::Ukrainian,
+            "yi" => Algorithm::Yiddish,
+            _ => return None,
+        };
+        Some(snowball_stemmers_rs::Stemmer::create(algorithm))
     }
 
     /// The articles and other short words the language elides before a vowel (`l'homme`,
@@ -84,9 +131,11 @@ impl Language {
     }
 }
 
-/// A Snowball stemmer: from `rust-stemmers`, or one it lacks from `concorde-stem`.
+/// A Snowball stemmer: from `rust-stemmers`, Indonesian from `concorde-stem`, the rest from
+/// Snowball 3.2 (`snowball_stemmers_rs`).
 enum Stemmer {
     Ported(rust_stemmers::Stemmer),
+    Snowball3(snowball_stemmers_rs::Stemmer),
     Indonesian,
     /// The first `n` characters: no language's stemmer, a probe of how much conflating
     /// inflections could win where no stemmer exists yet.
@@ -97,6 +146,7 @@ impl Stemmer {
     fn stem<'a>(&self, word: &'a str) -> std::borrow::Cow<'a, str> {
         match self {
             Self::Ported(stemmer) => stemmer.stem(word),
+            Self::Snowball3(stemmer) => stemmer.stem(word),
             Self::Indonesian => concorde_stem::indonesian(word),
             Self::Truncate(n) => std::borrow::Cow::Borrowed(
                 word.char_indices()
@@ -117,6 +167,9 @@ pub enum Stemming {
     /// The language's Snowball stemmer (Porter2 for English); none when Snowball has no
     /// stemmer for it.
     Snowball,
+    /// Snowball 3.2's stemmer for every language it has, also where `rust-stemmers` has an
+    /// older version: compares the two.
+    Snowball3,
     /// Every word cut to its first `n` characters, whatever the language: a probe of what a
     /// stemmer could win for a language without one, not a production analyzer.
     Truncate(u8),
@@ -313,6 +366,14 @@ impl WordOptions {
                     Forms::StemAndSurfaceField => "+surface",
                 },
             ],
+            Stemming::Snowball3 => [
+                "+snowball3",
+                match self.forms {
+                    Forms::Stem => "",
+                    Forms::SurfaceAndStem => "+dual",
+                    Forms::StemAndSurfaceField => "+surface",
+                },
+            ],
             Stemming::Truncate(n) => [
                 match n {
                     4 => "+trunc4",
@@ -403,6 +464,7 @@ impl WordAnalyzer {
         let stemmer = match options.stemming {
             Stemming::None => None,
             Stemming::Snowball => language.stemmer(),
+            Stemming::Snowball3 => language.snowball3().map(Stemmer::Snowball3),
             Stemming::Truncate(n) => Some(Stemmer::Truncate(usize::from(n))),
         };
         let stops = match options.stop_words {
@@ -752,6 +814,23 @@ mod tests {
         );
         // No Snowball stemmer for Korean: words stay as they are.
         assert_eq!(analyze("ko", stemmed, "running"), ["running"]);
+    }
+
+    #[test]
+    fn snowball3_stems_languages_rust_stemmers_lacks() {
+        let stemmed = WordOptions::plain().with_stemming(Stemming::Snowball);
+        for (language, text) in [
+            ("pl", "książkami książka"),
+            ("cs", "knihami kniha"),
+            ("uk", "книгами книга"),
+            ("hr", "knjigama knjiga"),
+            ("lt", "knygomis knyga"),
+            ("et", "raamatutega raamat"),
+        ] {
+            let stems = analyze(language, stemmed, text);
+            assert_eq!(stems.len(), 2, "{language}");
+            assert_eq!(stems.first(), stems.get(1), "{language}: {stems:?}");
+        }
     }
 
     #[test]

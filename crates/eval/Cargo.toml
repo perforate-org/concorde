@@ -21,6 +21,7 @@ concorde-segment = { path = "../segment" }
 concorde-stem = { path = "../stem" }
 morph-dict = { git = "https://github.com/perforate-org/morph-dict", rev = "5b640fd3704ae6c14479d3f6d371184c20ede5b8" }
 rust-stemmers = "1.2"
+snowball_stemmers_rs = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 stop-words = { version = "0.10", default-features = false, features = ["nltk"] }
