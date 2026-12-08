@@ -1,5 +1,6 @@
 //! Dictionary segmentation for the script runs of a [`super::WordAnalyzer`] that spaces do not
-//! cut into words: Hangul words over mecab-ko-dic, Thai runs over morph-dict's Thai dictionary.
+//! cut into words: Hangul words over mecab-ko-dic, Thai runs over morph-dict's Thai dictionary,
+//! runs of ideographs over its Chinese dictionary.
 
 use super::morph::{SyllableBigrams, open_dictionary, push_units};
 use crate::error::EvalError;
@@ -33,6 +34,16 @@ impl ScriptDictionary {
     /// As [`Self::korean`].
     pub fn thai(dir: &Path) -> Result<Self, EvalError> {
         Self::open(dir, DictionaryProfile::thai())
+    }
+
+    /// Opens the Chinese dictionary morph-dict's `just chinese` builds, in `dir`, under the
+    /// Chinese profile: each word's surface.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::korean`].
+    pub fn chinese(dir: &Path) -> Result<Self, EvalError> {
+        Self::open(dir, DictionaryProfile::chinese())
     }
 
     fn open(dir: &Path, profile: DictionaryProfile) -> Result<Self, EvalError> {
@@ -87,6 +98,21 @@ mod tests {
         assert_eq!(
             units(&dictionary, SyllableBigrams::With, "학교에서"),
             ["학교", "\u{1F}학교", "\u{1F}교에", "\u{1F}에서"]
+        );
+    }
+
+    #[test]
+    fn chinese_words_and_bigrams() {
+        let Some(dictionary) = named("MORPH_DICT_CHINESE", ScriptDictionary::chinese) else {
+            return;
+        };
+        assert_eq!(
+            units(&dictionary, SyllableBigrams::Without, "研究生命起源"),
+            ["研究", "生命", "起源"]
+        );
+        assert_eq!(
+            units(&dictionary, SyllableBigrams::With, "生命"),
+            ["生命", "\u{1F}生命"]
         );
     }
 

@@ -180,6 +180,18 @@ pub enum Thai {
     Dictionary(SyllableBigrams),
 }
 
+/// How runs of CJK ideographs without kana are cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Han {
+    /// Character bigrams, as for every CJK run.
+    Bigrams,
+    /// The words of morph-dict's Chinese dictionary, optionally followed by the character
+    /// bigrams (the analyzer needs [`WordAnalyzer::with_chinese`]). Runs with kana keep their
+    /// bigrams.
+    Dictionary(SyllableBigrams),
+}
+
 /// A [`WordAnalyzer`]'s configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -191,6 +203,7 @@ pub struct WordOptions {
     elision: Elision,
     hangul: Hangul,
     thai: Thai,
+    han: Han,
 }
 
 impl WordOptions {
@@ -205,6 +218,7 @@ impl WordOptions {
             elision: Elision::Keep,
             hangul: Hangul::Words,
             thai: Thai::Bigrams,
+            han: Han::Bigrams,
         }
     }
 
@@ -262,6 +276,18 @@ impl WordOptions {
         self.thai
     }
 
+    /// With `han`.
+    #[must_use]
+    pub const fn with_han(self, han: Han) -> Self {
+        Self { han, ..self }
+    }
+
+    /// How runs of ideographs without kana are cut.
+    #[must_use]
+    pub const fn han(self) -> Han {
+        self.han
+    }
+
     /// The modifiers of the analyzer's name, `+snowball+surface` say.
     fn suffix(self) -> String {
         let stemming = match self.stemming {
@@ -298,7 +324,22 @@ impl WordOptions {
             Thai::Dictionary(SyllableBigrams::Without) => "+thdic",
             Thai::Dictionary(SyllableBigrams::With) => "+thdic+bigram",
         };
-        [fold, elision, stemming[0], stemming[1], stop, hangul, thai].concat()
+        let han = match self.han {
+            Han::Bigrams => "",
+            Han::Dictionary(SyllableBigrams::Without) => "+zhdic",
+            Han::Dictionary(SyllableBigrams::With) => "+zhdic+bigram",
+        };
+        [
+            fold,
+            elision,
+            stemming[0],
+            stemming[1],
+            stop,
+            hangul,
+            thai,
+            han,
+        ]
+        .concat()
     }
 }
 
@@ -318,6 +359,7 @@ pub struct WordAnalyzer {
     elided: &'static [&'static str],
     korean: Option<ScriptDictionary>,
     thai: Option<ScriptDictionary>,
+    chinese: Option<ScriptDictionary>,
 }
 
 impl core::fmt::Debug for WordAnalyzer {
@@ -353,6 +395,7 @@ impl WordAnalyzer {
             elided,
             korean: None,
             thai: None,
+            chinese: None,
         }
     }
 
@@ -371,6 +414,33 @@ impl WordAnalyzer {
         Self {
             thai: Some(thai),
             ..self
+        }
+    }
+
+    /// The same analyzer with the Chinese dictionary [`Han::Dictionary`] reads.
+    #[must_use]
+    pub fn with_chinese(self, chinese: ScriptDictionary) -> Self {
+        Self {
+            chinese: Some(chinese),
+            ..self
+        }
+    }
+
+    /// The units of a CJK run: a run of ideographs alone through the Chinese dictionary when
+    /// [`Han::Dictionary`] asks for it, every other run [`cjk_units`].
+    fn push_cjk(&self, run: &str, out: &mut Vec<String>) -> Result<(), EvalError> {
+        match self.options.han {
+            Han::Dictionary(bigrams) if !run.chars().any(is_kana) => self
+                .chinese
+                .as_ref()
+                .ok_or_else(|| {
+                    EvalError::Engine("Han::Dictionary needs a Chinese dictionary".to_owned())
+                })?
+                .push_units(bigrams, run, out),
+            Han::Bigrams | Han::Dictionary(_) => {
+                out.extend(cjk_units(run));
+                Ok(())
+            }
         }
     }
 
@@ -469,7 +539,7 @@ impl Analyzer for WordAnalyzer {
         let mut out = Vec::new();
         for (cut, chunk) in chunks(&normalized) {
             match cut {
-                Cut::Cjk => out.extend(cjk_units(chunk)),
+                Cut::Cjk => self.push_cjk(chunk, &mut out)?,
                 Cut::Unspaced => self.push_unspaced(chunk, &mut out)?,
                 Cut::Spaced => chunk
                     .unicode_words()
@@ -531,6 +601,11 @@ fn chunks(text: &str) -> Vec<(Cut, &str)> {
 /// Thai, Lao, Myanmar and Khmer: scripts written without spaces between words.
 const fn is_unspaced(c: char) -> bool {
     matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}')
+}
+
+/// Hiragana or Katakana.
+const fn is_kana(c: char) -> bool {
+    matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FF}')
 }
 
 /// The Thai block.
@@ -661,6 +736,17 @@ mod tests {
             analyze("ko", WordOptions::plain(), "한국어를"),
             ["한국어를"]
         );
+    }
+
+    /// Runs of ideographs alone go to the Chinese dictionary, so without one they fail; a run
+    /// with kana keeps its bigrams.
+    #[test]
+    fn han_runs_need_the_chinese_dictionary() {
+        let options = WordOptions::plain().with_han(Han::Dictionary(SyllableBigrams::Without));
+        let analyzer = WordAnalyzer::new(Language::new("zh"), options);
+        assert!(analyzer.analyze("研究生命").is_err());
+        assert_eq!(analyzer.analyze("走った").unwrap(), ["走っ", "った"]);
+        assert_eq!(analyzer.name(), "words+zhdic");
     }
 
     #[test]
