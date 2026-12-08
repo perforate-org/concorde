@@ -29,7 +29,8 @@
 //!   stemmer could win for a language without one; `+lemma` looks each word up in the
 //!   dataset language's lemma table `{code}.tsv` (form, tab, lemma; simplemma's) in `--lemmas
 //!   DIR` (`CONCORDE_LEMMAS`), keeping a word it lacks, `+lemma4` cutting such a word to 4
-//!   characters; Bulgarian's `+snowball` is Lucene's light stemmer; `+fold` drops
+//!   characters; Bulgarian's `+snowball` is Lucene's light stemmer, Hebrew's `+snowball`
+//!   `concorde-stem`'s light stemmer of proclitics and plurals (Gleaph's `LANGUAGE hebrew`); `+fold` drops
 //!   diacritics, `+stop` the language's Snowball stop list (`+weakstop` keeps it in documents and
 //!   leaves it out of a query beside other words, under `segment` scoring), `+elision` the elided article in
 //!   front of a French or Italian word (`l'homme` → `homme`, as Lucene does), `+hangul` cuts Hangul into syllable bigrams.

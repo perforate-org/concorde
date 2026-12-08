@@ -39,6 +39,7 @@ impl Language {
         use rust_stemmers::Algorithm;
         let algorithm = match self.code.as_str() {
             "id" => return Some(Stemmer::Indonesian),
+            "he" => return Some(Stemmer::Hebrew),
             "bg" => return Some(Stemmer::Bulgarian),
             "ar" => Algorithm::Arabic,
             "da" => Algorithm::Danish,
@@ -139,6 +140,9 @@ enum Stemmer {
     Ported(rust_stemmers::Stemmer),
     Snowball3(snowball_stemmers_rs::Stemmer),
     Indonesian,
+    /// `concorde-stem`'s light Hebrew stemmer (Snowball has none): proclitic letters and
+    /// plural endings.
+    Hebrew,
     /// The first `n` characters: no language's stemmer, a probe of how much conflating
     /// inflections could win where no stemmer exists yet.
     Truncate(usize),
@@ -154,6 +158,7 @@ impl Stemmer {
             Self::Ported(stemmer) => stemmer.stem(word),
             Self::Snowball3(stemmer) => stemmer.stem(word),
             Self::Indonesian => concorde_stem::indonesian(word),
+            Self::Hebrew => concorde_stem::hebrew(word),
             Self::Truncate(n) => std::borrow::Cow::Borrowed(truncated(word, *n)),
             Self::Bulgarian => std::borrow::Cow::Owned(bulgarian(word)),
             Self::Lemmas(lemmas, fallback) => std::borrow::Cow::Owned(
@@ -919,6 +924,12 @@ mod tests {
             assert_eq!(stems.len(), 2, "{language}");
             assert_eq!(stems.first(), stems.get(1), "{language}: {stems:?}");
         }
+    }
+
+    #[test]
+    fn hebrew_sheds_proclitics_and_plurals() {
+        let stemmed = WordOptions::plain().with_stemming(Stemming::Snowball);
+        assert_eq!(analyze("he", stemmed, "והספרים ספר"), ["ספר", "ספר"]);
     }
 
     #[test]
