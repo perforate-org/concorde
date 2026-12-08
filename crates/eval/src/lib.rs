@@ -63,7 +63,7 @@ mod scoring;
 mod segment;
 
 pub use analyzer::{
-    Analyzer, CjkBigrams, Diacritics, Elision, Forms, Han, Hangul, Language, MorphAnalyzer,
+    Analyzer, CjkBigrams, Diacritics, Elision, Forms, Han, Hangul, Language, Lemmas, MorphAnalyzer,
     ScriptDictionary, SimpleAnalyzer, Stemming, StopWords, SyllableBigrams, Thai, WordAnalyzer,
     WordOptions,
 };

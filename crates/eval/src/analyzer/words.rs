@@ -2,6 +2,7 @@
 //! turn (stemming, stop words, diacritic folding), and bigrams for scripts written without
 //! spaces.
 
+use super::lemmas::{Lemmas, bulgarian};
 use super::morph::{BIGRAM_FIELD, SyllableBigrams};
 use super::script::ScriptDictionary;
 use super::{Analyzer, Class, cjk_units, class};
@@ -38,6 +39,7 @@ impl Language {
         use rust_stemmers::Algorithm;
         let algorithm = match self.code.as_str() {
             "id" => return Some(Stemmer::Indonesian),
+            "bg" => return Some(Stemmer::Bulgarian),
             "ar" => Algorithm::Arabic,
             "da" => Algorithm::Danish,
             "nl" => Algorithm::Dutch,
@@ -140,6 +142,10 @@ enum Stemmer {
     /// The first `n` characters: no language's stemmer, a probe of how much conflating
     /// inflections could win where no stemmer exists yet.
     Truncate(usize),
+    /// Lucene's light Bulgarian stemmer (Snowball has none).
+    Bulgarian,
+    /// A lemma table's lemma, else the word cut to `fallback` characters (0: the word).
+    Lemmas(Lemmas, usize),
 }
 
 impl Stemmer {
@@ -148,14 +154,27 @@ impl Stemmer {
             Self::Ported(stemmer) => stemmer.stem(word),
             Self::Snowball3(stemmer) => stemmer.stem(word),
             Self::Indonesian => concorde_stem::indonesian(word),
-            Self::Truncate(n) => std::borrow::Cow::Borrowed(
-                word.char_indices()
-                    .nth(*n)
-                    .and_then(|(end, _)| word.get(..end))
-                    .unwrap_or(word),
+            Self::Truncate(n) => std::borrow::Cow::Borrowed(truncated(word, *n)),
+            Self::Bulgarian => std::borrow::Cow::Owned(bulgarian(word)),
+            Self::Lemmas(lemmas, fallback) => std::borrow::Cow::Owned(
+                lemmas
+                    .lemma(word)
+                    .map_or_else(|| truncated(word, *fallback), |lemma| lemma)
+                    .to_owned(),
             ),
         }
     }
+}
+
+/// `word`'s first `n` characters; the whole word for `n` 0 or a shorter word.
+fn truncated(word: &str, n: usize) -> &str {
+    if n == 0 {
+        return word;
+    }
+    word.char_indices()
+        .nth(n)
+        .and_then(|(end, _)| word.get(..end))
+        .unwrap_or(word)
 }
 
 /// Whether a [`WordAnalyzer`] stems.
@@ -173,6 +192,9 @@ pub enum Stemming {
     /// Every word cut to its first `n` characters, whatever the language: a probe of what a
     /// stemmer could win for a language without one, not a production analyzer.
     Truncate(u8),
+    /// A lemma table's lemma (simplemma's, loaded with [`WordAnalyzer::with_lemmas`]), else
+    /// the word cut to the given number of characters (0: the word as it is).
+    Lemmas(u8),
 }
 
 impl Stemming {
@@ -185,6 +207,8 @@ impl Stemming {
             Self::Truncate(4) => "+trunc4",
             Self::Truncate(5) => "+trunc5",
             Self::Truncate(_) => "+trunc6",
+            Self::Lemmas(0) => "+lemma",
+            Self::Lemmas(_) => "+lemma4",
         }
     }
 }
@@ -373,6 +397,12 @@ impl WordOptions {
         Self { han, ..self }
     }
 
+    /// How words are stemmed.
+    #[must_use]
+    pub const fn stemming(self) -> Stemming {
+        self.stemming
+    }
+
     /// How runs of ideographs without kana are cut.
     #[must_use]
     pub const fn han(self) -> Han {
@@ -385,9 +415,10 @@ impl WordOptions {
             self.stemming.modifier(),
             match self.stemming {
                 Stemming::None => "",
-                Stemming::Snowball | Stemming::Snowball3 | Stemming::Truncate(_) => {
-                    self.forms.modifier()
-                }
+                Stemming::Snowball
+                | Stemming::Snowball3
+                | Stemming::Truncate(_)
+                | Stemming::Lemmas(_) => self.forms.modifier(),
             },
         ];
         let fold = match self.diacritics {
@@ -465,7 +496,8 @@ impl WordAnalyzer {
     #[must_use]
     pub fn new(language: Language, options: WordOptions) -> Self {
         let stemmer = match options.stemming {
-            Stemming::None => None,
+            // A lemma table comes with `with_lemmas`.
+            Stemming::None | Stemming::Lemmas(_) => None,
             Stemming::Snowball => language.stemmer(),
             Stemming::Snowball3 => language.snowball3().map(Stemmer::Snowball3),
             Stemming::Truncate(n) => Some(Stemmer::Truncate(usize::from(n))),
@@ -488,6 +520,18 @@ impl WordAnalyzer {
             thai: None,
             chinese: None,
         }
+    }
+
+    /// The same analyzer with the lemma table [`Stemming::Lemmas`] reads.
+    #[must_use]
+    pub fn with_lemmas(self, lemmas: Lemmas) -> Self {
+        let stemmer = match self.options.stemming {
+            Stemming::Lemmas(fallback) => Some(Stemmer::Lemmas(lemmas, usize::from(fallback))),
+            Stemming::None | Stemming::Snowball | Stemming::Snowball3 | Stemming::Truncate(_) => {
+                self.stemmer
+            }
+        };
+        Self { stemmer, ..self }
     }
 
     /// The same analyzer with the Korean dictionary [`Hangul::Dictionary`] reads.

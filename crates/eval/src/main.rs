@@ -26,7 +26,10 @@
 //!   the same kind of term, `+surface` the surface as a term of its own; `+snowball3` takes every
 //!   stemmer from Snowball 3.2, to compare with `rust-stemmers`' older ones; `+trunc4`, `+trunc5`
 //!   and `+trunc6` instead cut every word to its first 4, 5 or 6 characters, a probe of what a
-//!   stemmer could win for a language without one; `+fold` drops
+//!   stemmer could win for a language without one; `+lemma` looks each word up in the
+//!   dataset language's lemma table `{code}.tsv` (form, tab, lemma; simplemma's) in `--lemmas
+//!   DIR` (`CONCORDE_LEMMAS`), keeping a word it lacks, `+lemma4` cutting such a word to 4
+//!   characters; Bulgarian's `+snowball` is Lucene's light stemmer; `+fold` drops
 //!   diacritics, `+stop` the language's Snowball stop list, `+elision` the elided article in
 //!   front of a French or Italian word (`l'homme` → `homme`, as Lucene does), `+hangul` cuts Hangul into syllable bigrams.
 //!   `+kodic` analyzes Hangul words with the compiled mecab-ko-dic in `--kodic DIR`
@@ -55,14 +58,14 @@
 
 use concorde_eval::{
     Analyzer, Bm25, CjkBigrams, ConcordeIndex, Dataset, Diacritics, Elision, Emission, EvalError,
-    Expansion, Forms, Han, Hangul, Language, MorphAnalyzer, Perturbation, RankIndex, Report,
-    Retriever, RunConfig, RunReport, ScriptDictionary, SegmentIndex, SimpleAnalyzer, Stemming,
-    StopWords, SyllableBigrams, TfSum, Thai, WordAnalyzer, WordOptions, evaluate,
+    Expansion, Forms, Han, Hangul, Language, Lemmas, MorphAnalyzer, Perturbation, RankIndex,
+    Report, Retriever, RunConfig, RunReport, ScriptDictionary, SegmentIndex, SimpleAnalyzer,
+    Stemming, StopWords, SyllableBigrams, TfSum, Thai, WordAnalyzer, WordOptions, evaluate,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball|+snowball3|+trunc4|+trunc5|+trunc6[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]][+zhdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--zhdic DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] [--expand exact,fuzzy,prefix] [--perturb none,typo,truncate] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball|+snowball3|+trunc4|+trunc5|+trunc6|+lemma|+lemma4[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]][+zhdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--zhdic DIR] [--lemmas DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] [--expand exact,fuzzy,prefix] [--perturb none,typo,truncate] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +93,7 @@ struct Args {
     kodic: Option<PathBuf>,
     thdic: Option<PathBuf>,
     zhdic: Option<PathBuf>,
+    lemmas: Option<PathBuf>,
     language: Option<String>,
     k1: f64,
     b: f64,
@@ -115,6 +119,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         kodic: std::env::var_os("MORPH_DICT_KODIC").map(PathBuf::from),
         thdic: std::env::var_os("MORPH_DICT_THAI").map(PathBuf::from),
         zhdic: std::env::var_os("MORPH_DICT_CHINESE").map(PathBuf::from),
+        lemmas: std::env::var_os("CONCORDE_LEMMAS").map(PathBuf::from),
         language: None,
         k1: defaults.k1(),
         b: defaults.b(),
@@ -135,6 +140,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--kodic" => args.kodic = Some(PathBuf::from(value()?)),
             "--thdic" => args.thdic = Some(PathBuf::from(value()?)),
             "--zhdic" => args.zhdic = Some(PathBuf::from(value()?)),
+            "--lemmas" => args.lemmas = Some(PathBuf::from(value()?)),
             "--language" => args.language = Some(value()?),
             "--k1" => args.k1 = number(&value()?)?,
             "--b" => args.b = number(&value()?)?,
@@ -229,6 +235,8 @@ fn words(rest: &str) -> Result<WordOptions, String> {
             "trunc4" => options.with_stemming(Stemming::Truncate(4)),
             "trunc5" => options.with_stemming(Stemming::Truncate(5)),
             "trunc6" => options.with_stemming(Stemming::Truncate(6)),
+            "lemma" => options.with_stemming(Stemming::Lemmas(0)),
+            "lemma4" => options.with_stemming(Stemming::Lemmas(4)),
             "dual" => options.with_forms(Forms::SurfaceAndStem),
             "surface" => options.with_forms(Forms::StemAndSurfaceField),
             "stop" => options.with_stop_words(StopWords::Drop),
@@ -270,6 +278,7 @@ fn number<T: core::str::FromStr>(text: &str) -> Result<T, String> {
 /// The dictionaries a run's analyzers read, each opened once.
 struct Dictionaries<'a> {
     ipadic: Option<&'a Path>,
+    lemmas: Option<&'a Path>,
     kodic: Option<ScriptDictionary>,
     thdic: Option<ScriptDictionary>,
     zhdic: Option<ScriptDictionary>,
@@ -306,6 +315,7 @@ impl<'a> Dictionaries<'a> {
         )?;
         Ok(Self {
             ipadic: args.ipadic.as_deref(),
+            lemmas: args.lemmas.as_deref(),
             kodic,
             thdic,
             zhdic,
@@ -342,6 +352,14 @@ fn open(
         AnalyzerChoice::Simple => Box::new(SimpleAnalyzer::new()),
         AnalyzerChoice::Words(options) => {
             let analyzer = WordAnalyzer::new(Language::new(language), options);
+            let analyzer = if matches!(options.stemming(), Stemming::Lemmas(_)) {
+                let dir = dictionaries.lemmas.ok_or_else(|| {
+                    EvalError::Engine("+lemma needs --lemmas DIR or CONCORDE_LEMMAS".to_owned())
+                })?;
+                analyzer.with_lemmas(Lemmas::load(&dir.join(format!("{language}.tsv")))?)
+            } else {
+                analyzer
+            };
             let analyzer = match &dictionaries.kodic {
                 Some(kodic) => analyzer.with_korean(kodic.clone()),
                 None => analyzer,
@@ -490,6 +508,7 @@ mod tests {
         kodic: None,
         thdic: None,
         zhdic: None,
+        lemmas: None,
     };
 
     #[test]
