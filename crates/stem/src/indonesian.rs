@@ -152,23 +152,9 @@ impl Stemming {
     fn remove_second_order_prefix(&mut self, cursor: usize) -> Result<(), Done> {
         let rest = self.text.get(cursor..).ok_or(Done)?;
         let (cut, kind) = if let Some(after) = rest.strip_prefix("pe") {
-            if after.starts_with('r') {
-                (3, Prefix::Per)
-            } else if after.starts_with("lajar") {
-                (3, self.prefix)
-            } else {
-                (2, Prefix::Per)
-            }
-        } else if let Some(after) = rest.strip_prefix("be") {
-            if after.starts_with('r') || after.starts_with("lajar") {
-                (3, Prefix::Ber)
-            } else if consonant_then_er(after) {
-                (2, Prefix::Ber)
-            } else {
-                return Err(Done);
-            }
+            pe(after, self.prefix)
         } else {
-            return Err(Done);
+            rest.strip_prefix("be").and_then(be).ok_or(Done)?
         };
         let end = cursor.checked_add(cut).ok_or(Done)?;
         self.text.replace_range(cursor..end, "");
@@ -203,6 +189,30 @@ impl Stemming {
         self.text.truncate(end);
         self.took_one();
         Ok(())
+    }
+}
+
+/// What `pe-` takes, given what follows it: `per-`, `pel-` before `ajar` (the prefix staying
+/// `current`), else `pe-`.
+fn pe(after: &str, current: Prefix) -> (usize, Prefix) {
+    if after.starts_with('r') {
+        (3, Prefix::Per)
+    } else if after.starts_with("lajar") {
+        (3, current)
+    } else {
+        (2, Prefix::Per)
+    }
+}
+
+/// What `be-` takes, given what follows it: `ber-`, `bel-` before `ajar`, or `be-` before a
+/// consonant and `er`; nothing otherwise.
+fn be(after: &str) -> Option<(usize, Prefix)> {
+    if after.starts_with('r') || after.starts_with("lajar") {
+        Some((3, Prefix::Ber))
+    } else if consonant_then_er(after) {
+        Some((2, Prefix::Ber))
+    } else {
+        None
     }
 }
 
