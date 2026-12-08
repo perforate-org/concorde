@@ -258,6 +258,10 @@ pub enum StopWords {
     /// measured before it (about 1,300 English words, `computer` and `research` among them)
     /// drops words a query means.
     Drop,
+    /// Kept in documents, left out of a query unless nothing but stop words remains
+    /// ([`super::Analyzer::stop_units`]): the query is as fast as with [`StopWords::Drop`], and a query
+    /// of stop words alone (`The Who`) still finds its documents.
+    Weak,
 }
 
 /// Whether an elided article goes from the front of a word (`l'homme` → `homme`).
@@ -428,6 +432,7 @@ impl WordOptions {
         let stop = match self.stop_words {
             StopWords::Keep => "",
             StopWords::Drop => "+stop",
+            StopWords::Weak => "+weakstop",
         };
         let elision = match self.elision {
             Elision::Keep => "",
@@ -503,7 +508,7 @@ impl WordAnalyzer {
             Stemming::Truncate(n) => Some(Stemmer::Truncate(usize::from(n))),
         };
         let stops = match options.stop_words {
-            StopWords::Keep => HashSet::new(),
+            StopWords::Keep | StopWords::Weak => HashSet::new(),
             StopWords::Drop => language.stop_words().iter().copied().collect(),
         };
         let elided = match options.elision {
@@ -621,14 +626,31 @@ impl WordAnalyzer {
             .map_or(word, |(_, rest)| rest)
     }
 
+    /// `text` after Gleaph's pre-pass, its diacritics folded when the options say so.
+    fn normalized(&self, text: &str) -> String {
+        let normalized = morph_dict::normalize::prepass(text);
+        match self.options.diacritics {
+            Diacritics::Keep => normalized,
+            Diacritics::Fold => normalized
+                .nfd()
+                .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
+                .nfc()
+                .collect(),
+        }
+    }
+
+    /// `word` without an elided article in front or a possessive `'s` behind (it goes, as in
+    /// Lucene's English analyzer).
+    fn bare<'w>(&self, word: &'w str) -> &'w str {
+        let word = self.unelided(word);
+        word.strip_suffix("'s")
+            .or_else(|| word.strip_suffix("’s"))
+            .unwrap_or(word)
+    }
+
     /// The units of one word that is neither CJK nor unspaced.
     fn push_word(&self, word: &str, out: &mut Vec<String>) -> Result<(), EvalError> {
-        let word = self.unelided(word);
-        // A possessive `'s` goes, as in Lucene's English analyzer.
-        let word = word
-            .strip_suffix("'s")
-            .or_else(|| word.strip_suffix("’s"))
-            .unwrap_or(word);
+        let word = self.bare(word);
         if self.stops.contains(word) {
             return Ok(());
         }
@@ -662,15 +684,7 @@ impl Analyzer for WordAnalyzer {
     }
 
     fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError> {
-        let normalized = morph_dict::normalize::prepass(text);
-        let normalized = match self.options.diacritics {
-            Diacritics::Keep => normalized,
-            Diacritics::Fold => normalized
-                .nfd()
-                .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
-                .nfc()
-                .collect(),
-        };
+        let normalized = self.normalized(text);
         let mut out = Vec::new();
         for (cut, chunk) in chunks(&normalized) {
             match cut {
@@ -682,6 +696,33 @@ impl Analyzer for WordAnalyzer {
             }
         }
         Ok(out)
+    }
+
+    /// Under [`StopWords::Weak`], the units of the query's stop words that none of its other
+    /// words analyzes to: a stop word's stem (`have` of `having`, or under a four-character
+    /// prefix `zelo` of Slovenian `zelo`) still counts when a word the query means shares it.
+    fn stop_units(&self, query: &str) -> Result<HashSet<String>, EvalError> {
+        if self.options.stop_words != StopWords::Weak {
+            return Ok(HashSet::new());
+        }
+        let stops: HashSet<&str> = self.language.stop_words().iter().copied().collect();
+        let normalized = self.normalized(query);
+        let (mut stopped, mut meant) = (HashSet::new(), HashSet::new());
+        let words = chunks(&normalized)
+            .into_iter()
+            .filter(|(cut, _)| *cut == Cut::Spaced)
+            .flat_map(|(_, chunk)| chunk.unicode_words());
+        for word in words {
+            let mut units = Vec::new();
+            self.push_word(word, &mut units)?;
+            let side = if stops.contains(self.bare(word)) {
+                &mut stopped
+            } else {
+                &mut meant
+            };
+            side.extend(units);
+        }
+        Ok(stopped.difference(&meant).cloned().collect())
     }
 
     /// Under [`Han::Dictionary`] with bigrams, a Chinese run's words and bigrams cover its
@@ -948,6 +989,35 @@ mod tests {
         assert!(analyzer.analyze("研究生命").is_err());
         assert_eq!(analyzer.analyze("走った").unwrap(), ["走っ", "った"]);
         assert_eq!(analyzer.name(), "words+zhdic");
+    }
+
+    /// Weak stop words stay in documents; in a query their units go, but for those a word
+    /// the query means shares.
+    #[test]
+    fn weak_stop_words_stay_but_leave_queries() {
+        let options = WordOptions::plain()
+            .with_stemming(Stemming::Snowball)
+            .with_forms(Forms::StemAndSurfaceField)
+            .with_stop_words(StopWords::Weak);
+        assert_eq!(
+            analyze("en", options, "the having"),
+            ["\u{1E}the", "the", "\u{1E}having", "have"]
+        );
+        let analyzer = WordAnalyzer::new(Language::new("en"), options);
+        let units = |query| {
+            let mut units: Vec<String> = analyzer.stop_units(query).unwrap().into_iter().collect();
+            units.sort();
+            units
+        };
+        assert_eq!(
+            units("The having graph"),
+            ["\u{1E}having", "\u{1E}the", "have", "the"]
+        );
+        assert_eq!(units("having haves"), ["\u{1E}having"]);
+        assert_eq!(units("graph"), Vec::<String>::new());
+        assert_eq!(analyzer.name(), "words+snowball+surface+weakstop");
+        let kept = WordAnalyzer::new(Language::new("en"), WordOptions::plain());
+        assert!(kept.stop_units("the").unwrap().is_empty());
     }
 
     /// With the dictionary's bigrams, the units of a Chinese run are weak: a one-ideograph
