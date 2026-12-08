@@ -2,10 +2,11 @@
 //! turn (stemming, stop words, diacritic folding), and bigrams for scripts written without
 //! spaces.
 
-use super::morph::SyllableBigrams;
+use super::morph::{BIGRAM_FIELD, SyllableBigrams};
 use super::script::ScriptDictionary;
 use super::{Analyzer, Class, cjk_units, class};
 use crate::error::EvalError;
+use concorde_segment::Share;
 use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
@@ -548,6 +549,42 @@ impl Analyzer for WordAnalyzer {
         }
         Ok(out)
     }
+
+    /// Under [`Han::Dictionary`] with bigrams, a Chinese run's words and bigrams cover its
+    /// characters twice: each unit written in ideographs alone is weak, a one-ideograph word
+    /// of the dictionary (a lone ideograph's own unigram carries the bigram marker) past a
+    /// tenth of the documents, any other past three tenths.
+    fn weakness(&self, unit: &str) -> Option<Share> {
+        if self.options.han != Han::Dictionary(SyllableBigrams::With) {
+            return None;
+        }
+        let marked = unit.strip_prefix(BIGRAM_FIELD);
+        let body = marked.unwrap_or(unit);
+        if body.is_empty() || !body.chars().all(is_dictionary_ideograph) {
+            return None;
+        }
+        let mut chars = body.chars();
+        Some(match (marked, chars.next(), chars.next()) {
+            (None, Some(_), None) => ONE_IDEOGRAPH_WORDS,
+            _ => IDEOGRAPH_UNITS,
+        })
+    }
+}
+
+/// How common a one-ideograph Chinese word may be (的, 是, 在) and still count. On MIRACL-zh
+/// and MLDR-zh, leaving these out past a tenth of the documents cost 0.001 and 0.002 nDCG@10
+/// and made queries 1.6 and 1.3 times faster; every one of them left out cost up to 0.011.
+const ONE_IDEOGRAPH_WORDS: Share = Share::percent(10);
+
+/// How common any other unit of a Chinese run, a longer word or a bigram, may be and still
+/// count. Past three tenths, beside [`ONE_IDEOGRAPH_WORDS`], MLDR-zh's queries were 1.2 times
+/// faster again for 0.0005 nDCG@10; past a fifth they lost 0.007.
+const IDEOGRAPH_UNITS: Share = Share::percent(30);
+
+/// Whether `c` is of the CJK Unified Ideographs block, the characters of the Chinese
+/// dictionary's words.
+const fn is_dictionary_ideograph(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}')
 }
 
 /// Whether a word's units were already emitted.
@@ -747,6 +784,30 @@ mod tests {
         assert!(analyzer.analyze("研究生命").is_err());
         assert_eq!(analyzer.analyze("走った").unwrap(), ["走っ", "った"]);
         assert_eq!(analyzer.name(), "words+zhdic");
+    }
+
+    /// With the dictionary's bigrams, the units of a Chinese run are weak: a one-ideograph
+    /// word past a tenth of the documents, the rest past three tenths. Nothing else is.
+    #[test]
+    fn chinese_units_are_weak_beside_their_bigrams() {
+        let with = WordAnalyzer::new(
+            Language::new("zh"),
+            WordOptions::plain().with_han(Han::Dictionary(SyllableBigrams::With)),
+        );
+        assert_eq!(with.weakness("的"), Some(Share::percent(10)));
+        assert_eq!(with.weakness("研究"), Some(Share::percent(30)));
+        assert_eq!(with.weakness("\u{1F}研究"), Some(Share::percent(30)));
+        assert_eq!(with.weakness("\u{1F}研"), Some(Share::percent(30)));
+        for unit in ["data", "走っ", "\u{1F}", "", "研a"] {
+            assert_eq!(with.weakness(unit), None, "{unit:?}");
+        }
+        let without = WordAnalyzer::new(
+            Language::new("zh"),
+            WordOptions::plain().with_han(Han::Dictionary(SyllableBigrams::Without)),
+        );
+        assert_eq!(without.weakness("的"), None);
+        let bigrams = WordAnalyzer::new(Language::new("zh"), WordOptions::plain());
+        assert_eq!(bigrams.weakness("研究"), None);
     }
 
     #[test]

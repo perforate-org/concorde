@@ -12,8 +12,8 @@ use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, FieldNorm, Impacts, No
 use concorde_segment::{
     Analyzer, BuildError, CorruptSegment, DeletedDocs, Document, Edits, Expansions, FieldId,
     FieldSpec, Frequencies, Fuzzy, LengthNorms, Merge, MergeError, Phrase, PhraseError,
-    PhraseQuery, PositionLists, Positions, Progress, Schema, Segment, SegmentWriter, Source, Spool,
-    SpoolError, Stream, View, Word, WordQuery, merge, search, search_phrase, search_words,
+    PhraseQuery, PositionLists, Positions, Progress, Schema, Segment, SegmentWriter, Share, Source,
+    Spool, SpoolError, Stream, View, Word, WordQuery, merge, search, search_phrase, search_words,
 };
 use proptest::prelude::*;
 extern crate alloc;
@@ -649,6 +649,79 @@ fn hits_of_several_segments_order_by_score_before_key() {
             .collect::<Vec<_>>(),
         [&b"b"[..]]
     );
+}
+
+#[test]
+fn weak_words_drop_out_while_common_and_others_remain() {
+    let doc = |key: u8, body: &[&str]| Doc {
+        key: vec![key],
+        body: body.iter().map(|unit| (*unit).to_owned()).collect(),
+        tags: vec![],
+        text: vec![],
+    };
+    // Twenty documents over two segments: `of` in three (more than a tenth), `in` in two (a
+    // tenth exactly, one per segment), `cat` and `dog` in one each.
+    let body = |key: u8| -> &[&str] {
+        match key {
+            0 => &["of", "cat"],
+            1 | 11 => &["of"],
+            2 | 12 => &["in"],
+            3 => &["dog"],
+            _ => &["filler"],
+        }
+    };
+    let first = write(&(0..10).map(|key| doc(key, body(key))).collect::<Vec<_>>());
+    let second = write(&(10..20).map(|key| doc(key, body(key))).collect::<Vec<_>>());
+    let (first, second) = (
+        Segment::open(&first).unwrap(),
+        Segment::open(&second).unwrap(),
+    );
+    let none = DeletedDocs::new();
+    let views = [View::new(&first, &none), View::new(&second, &none)];
+    let keys = |words: &[Word<'_>]| -> BTreeSet<u8> {
+        let query = WordQuery::new(words.iter().copied());
+        search_words(&views, BODY, &query, Bm25Params::default(), 20)
+            .unwrap()
+            .iter()
+            .map(|hit| hit.key()[0])
+            .collect()
+    };
+    let set = |keys: &[u8]| keys.iter().copied().collect::<BTreeSet<u8>>();
+    let tenth = Share::percent(10);
+    // Common beside another word: left out, as if never asked for.
+    assert_eq!(
+        keys(&[Word::Weak(b"of", tenth), Word::Exact(b"cat")]),
+        set(&[0])
+    );
+    // A tenth exactly is not common.
+    assert_eq!(
+        keys(&[Word::Weak(b"in", tenth), Word::Exact(b"dog")]),
+        set(&[2, 3, 12])
+    );
+    // Alone, or beside only common weak words, it counts.
+    assert_eq!(keys(&[Word::Weak(b"of", tenth)]), set(&[0, 1, 11]));
+    // A word of the query that matches nothing still remains: the common one stays out.
+    assert_eq!(
+        keys(&[Word::Weak(b"of", tenth), Word::Exact(b"absent")]),
+        set(&[])
+    );
+    // Each word has its own share.
+    assert_eq!(
+        keys(&[Word::Weak(b"of", Share::percent(15)), Word::Exact(b"cat")]),
+        set(&[0, 1, 11])
+    );
+    assert_eq!(
+        keys(&[Word::Weak(b"of", Share::percent(100)), Word::Exact(b"cat")]),
+        set(&[0, 1, 11])
+    );
+    assert_eq!(
+        keys(&[Word::Weak(b"of", Share::percent(0)), Word::Exact(b"dog")]),
+        set(&[3])
+    );
+    assert_eq!(Share::percent(30).get(), 30);
+    // Highlighting marks it all the same.
+    assert!(Word::Weak(b"of", tenth).matches(b"of"));
+    assert!(!Word::Weak(b"of", tenth).matches(b"off"));
 }
 
 #[test]

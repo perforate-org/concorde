@@ -102,6 +102,7 @@ pub concorde_segment::Progress::Running
 pub concorde_segment::Word::Exact(&'q [u8])
 pub concorde_segment::Word::Fuzzy(concorde_segment::Fuzzy<'q>)
 pub concorde_segment::Word::Prefix(&'q [u8])
+pub concorde_segment::Word::Weak(&'q [u8], concorde_segment::Share)
 impl concorde_segment::Word<'_>
 pub fn concorde_segment::Word<'_>::matches(&self, &[u8]) -> bool
 impl<'q> core::iter::traits::collect::FromIterator<concorde_segment::Word<'q>> for concorde_segment::WordQuery
@@ -247,6 +248,10 @@ pub fn concorde_segment::SegmentWriter::finish(self) -> core::result::Result<all
 pub fn concorde_segment::SegmentWriter::is_empty(&self) -> bool
 pub fn concorde_segment::SegmentWriter::len(&self) -> usize
 pub const fn concorde_segment::SegmentWriter::new(concorde_segment::Schema) -> Self
+pub struct concorde_segment::Share(_)
+impl concorde_segment::Share
+pub const fn concorde_segment::Share::get(self) -> u8
+pub const fn concorde_segment::Share::percent(u8) -> Self
 #[non_exhaustive] pub struct concorde_segment::SpoolError
 impl concorde_segment::SpoolError
 pub const fn concorde_segment::SpoolError::new() -> Self

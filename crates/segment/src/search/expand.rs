@@ -40,6 +40,14 @@ use core::num::NonZeroU16;
 pub enum Word<'q> {
     /// The term as written.
     Exact(&'q [u8]),
+    /// The term as written while it is rare: left out when more than the [`Share`] of the
+    /// field's documents hold it, unless no other word of the query would be left.
+    ///
+    /// For a unit that says little on its own beside the others an analyzer emits over the
+    /// same text, such as the words and character bigrams of a Chinese run, which cover the
+    /// same characters twice. A common term's list is among the longest of a query, and
+    /// adding little to any score it keeps the top-k floor from rising.
+    Weak(&'q [u8], Share),
     /// Every term starting with these bytes, the bytes themselves included.
     Prefix(&'q [u8]),
     /// Every term within a few edits of a word.
@@ -52,7 +60,7 @@ impl Word<'_> {
     #[must_use]
     pub fn matches(&self, term: &[u8]) -> bool {
         match self {
-            Self::Exact(exact) => term == *exact,
+            Self::Exact(exact) | Self::Weak(exact, _) => term == *exact,
             Self::Prefix(prefix) => term.starts_with(prefix),
             Self::Fuzzy(fuzzy) => {
                 fuzzy.bounds(term)
@@ -111,6 +119,30 @@ impl<'q> Fuzzy<'q> {
     /// Whether `term` lies within the bounds.
     fn bounds(&self, term: &[u8]) -> bool {
         term >= self.from && self.before.is_none_or(|before| term < before)
+    }
+}
+
+/// How common a [`Word::Weak`] may be and still count: the most of a field's documents, in
+/// percent, that may hold it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Share(u8);
+
+impl Share {
+    /// `percent` of the documents: from 100 on, a word always counts.
+    #[must_use]
+    pub const fn percent(percent: u8) -> Self {
+        Self(percent)
+    }
+
+    /// The share in percent.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Whether a term in `df` of `documents` documents is held by more than the share.
+    fn exceeded(self, df: u64, documents: u64) -> bool {
+        df.saturating_mul(100) > documents.saturating_mul(u64::from(self.0))
     }
 }
 
@@ -185,7 +217,7 @@ impl WordQuery {
             .words
             .into_iter()
             .filter(|word| match word {
-                Owned::Exact(term) => {
+                Owned::Exact(term) | Owned::Weak(term, _) => {
                     let fresh = terms.binary_search(term).is_err() && !seen.contains(term);
                     seen.push(term.clone());
                     fresh
@@ -201,6 +233,7 @@ impl WordQuery {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Owned {
     Exact(Vec<u8>),
+    Weak(Vec<u8>, Share),
     Prefix(Vec<u8>),
     Fuzzy {
         word: String,
@@ -214,6 +247,7 @@ impl From<Word<'_>> for Owned {
     fn from(word: Word<'_>) -> Self {
         match word {
             Word::Exact(term) => Self::Exact(term.to_vec()),
+            Word::Weak(term, share) => Self::Weak(term.to_vec(), share),
             Word::Prefix(prefix) => Self::Prefix(prefix.to_vec()),
             Word::Fuzzy(fuzzy) => Self::Fuzzy {
                 word: fuzzy.word.into(),
@@ -230,6 +264,7 @@ impl Owned {
     fn word(&self) -> Word<'_> {
         match self {
             Self::Exact(term) => Word::Exact(term),
+            Self::Weak(term, share) => Word::Weak(term, *share),
             Self::Prefix(prefix) => Word::Prefix(prefix),
             Self::Fuzzy {
                 word,
@@ -247,18 +282,42 @@ impl Owned {
 }
 
 /// The query terms `query` stands for in `field` of `views`: by view, by term, their postings
-/// there, and by term, their weights with `bm25`.
+/// there, and by term, their weights with `bm25`. A [`Word::Weak`] held by more than its share
+/// of the field's `documents` stands for none while another word stands for some.
 pub(super) fn resolve<'s, S: Source>(
     views: &[View<'s, S>],
     field: FieldId,
     query: &WordQuery,
-    bm25: &Bm25,
+    (bm25, documents): (&Bm25, u64),
 ) -> Result<TermsAndWeights<'s>, CorruptSegment> {
     let mut postings: Vec<Vec<Option<TermPostings<'s>>>> =
         views.iter().map(|_| Vec::new()).collect();
     let mut weights = Vec::new();
-    for word in query.words.iter().map(Owned::word) {
-        let kept = keep(candidates(views, field, word)?, query.expansions);
+    let words = query
+        .words
+        .iter()
+        .map(|word| {
+            let word = word.word();
+            Ok((
+                word,
+                keep(candidates(views, field, word)?, query.expansions),
+            ))
+        })
+        .collect::<Result<Vec<_>, CorruptSegment>>()?;
+    let common: Vec<bool> = words
+        .iter()
+        .map(|(word, kept)| {
+            let Word::Weak(_, share) = word else {
+                return false;
+            };
+            kept.iter().any(|term| share.exceeded(term.df, documents))
+        })
+        .collect();
+    let others_remain = common.contains(&false);
+    for ((word, kept), common) in words.into_iter().zip(common) {
+        if common && others_remain {
+            continue;
+        }
         let Some(df) = kept.iter().map(|term| term.df).max() else {
             continue;
         };
@@ -285,7 +344,7 @@ fn candidates<S: Source>(
     word: Word<'_>,
 ) -> Result<Vec<Candidate>, CorruptSegment> {
     match word {
-        Word::Exact(term) => exact(views, field, term),
+        Word::Exact(term) | Word::Weak(term, _) => exact(views, field, term),
         Word::Prefix(prefix) => expand(views, field, prefix, || PrefixWalk::new(prefix)),
         Word::Fuzzy(fuzzy) => nearest(views, field, fuzzy),
     }
@@ -299,7 +358,7 @@ fn share(weight: TermWeight, term: &Candidate, df: u64, word: Word<'_>) -> TermW
     let edits = u32::from(term.edits);
     let chars = match word {
         Word::Fuzzy(fuzzy) => u32::try_from(fuzzy.word.chars().count()).unwrap_or(u32::MAX),
-        Word::Exact(_) | Word::Prefix(_) => return weight,
+        Word::Exact(_) | Word::Weak(..) | Word::Prefix(_) => return weight,
     };
     if edits == 0 {
         weight

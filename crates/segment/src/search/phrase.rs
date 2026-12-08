@@ -211,10 +211,12 @@ pub fn search_phrase<S: Source>(
     if k == 0 {
         return Ok(Vec::new());
     }
-    let bm25 = Bm25::new(params_for(spec, params), collection(views, field));
+    let stats = collection(views, field);
+    let bm25 = Bm25::new(params_for(spec, params), stats);
     let terms: Vec<&[u8]> = query.terms.iter().map(Vec::as_slice).collect();
     let (mut found_terms, mut weights) = term_postings(views, field, &terms, &bm25)?;
-    let (others, other_weights) = super::expand::resolve(views, field, &query.others, &bm25)?;
+    let (others, other_weights) =
+        super::expand::resolve(views, field, &query.others, (&bm25, stats.docs()))?;
     for (found, other) in found_terms.iter_mut().zip(others) {
         found.extend(other);
     }

@@ -12,6 +12,7 @@ pub use words::{
 };
 
 use crate::error::EvalError;
+use concorde_segment::Share;
 
 /// Turns text into the units an engine indexes and looks up.
 ///
@@ -28,6 +29,14 @@ pub trait Analyzer {
     /// [`EvalError::Engine`] when the analyzer cannot take `text` (a dictionary analyzer's line
     /// bound, say).
     fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError>;
+
+    /// How common `unit`, of a query, may be before a search leaves it out
+    /// (`concorde_segment::Word::Weak`), when it says little beside the other units the
+    /// analyzer emits over the same text. `None`, always counting, by default.
+    fn weakness(&self, unit: &str) -> Option<Share> {
+        let _ = unit;
+        None
+    }
 }
 
 /// A borrowed analyzer analyzes as its referent, so one opened dictionary serves several engines.
@@ -38,6 +47,10 @@ impl<A: Analyzer + ?Sized> Analyzer for &A {
 
     fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError> {
         (**self).analyze(text)
+    }
+
+    fn weakness(&self, unit: &str) -> Option<Share> {
+        (**self).weakness(unit)
     }
 }
 

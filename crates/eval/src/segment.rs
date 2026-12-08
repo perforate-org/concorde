@@ -123,7 +123,12 @@ impl<A: Analyzer> Retriever for SegmentIndex<A> {
                     Word::Fuzzy(Fuzzy::new(unit, edits))
                 }),
             Expansion::Prefix if last.as_ref() == Some(unit) => Word::Prefix(unit.as_bytes()),
-            Expansion::Exact | Expansion::Prefix => Word::Exact(unit.as_bytes()),
+            Expansion::Exact | Expansion::Prefix => self
+                .analyzer
+                .weakness(unit)
+                .map_or(Word::Exact(unit.as_bytes()), |share| {
+                    Word::Weak(unit.as_bytes(), share)
+                }),
         });
         let none = DeletedDocs::new();
         let found = search_words(
