@@ -39,6 +39,7 @@ and subsetting.
 | mldr-ja | ja | Wikipedia articles (long) | questions | MLDR test, subset |
 | mldr-LANG (opt-in) | ar de en es fr hi it ko pt ru th zh | Wikipedia articles (long) | questions | MLDR test, subset |
 | miracl-LANG (opt-in) | ar bn de en es fa fi fr hi id ko ru sw te th yo zh | Wikipedia passages (short) | questions | MIRACL dev, subset |
+| webfaq-LANG (opt-in) | 49 languages (`WEBFAQ` in the script) | answers on web pages | FAQ questions | MTEB WebFAQRetrieval test, subset; needs pyarrow |
 
 A subset keeps every document judged for the kept queries and a seeded uniform sample of the
 rest (`--max-docs`, default 100,000; MLDR a fifth of that; `--max-queries`, default 1,000).
@@ -74,7 +75,9 @@ language-independent baseline for every script (UAX #29 words, numbers whole, CJ
 grapheme bigrams for Thai, Lao, Khmer and Myanmar) with modifiers for the knobs Lucene's language
 analyzers turn: `+snowball` (stem only; `+dual` adds the surface as the same kind of term,
 `+surface` as a term of its own), `+fold` (diacritics), `+stop` (the Snowball stop list, which
-Gleaph's `WITHOUT STOP WORDS` drops) and `+hangul` (syllable bigrams). Stemmers and stop words follow the dataset's language, taken from the
+Gleaph's `WITHOUT STOP WORDS` drops) and `+hangul` (syllable bigrams). `+trunc4`, `+trunc5` and `+trunc6` cut every word to its first characters instead of
+stemming it: not a production analyzer but a probe of what a stemmer could win in a language
+that has none yet. Stemmers and stop words follow the dataset's language, taken from the
 directory name's suffix (`mldr-de`), English otherwise, or `--language`:
 
 ```sh

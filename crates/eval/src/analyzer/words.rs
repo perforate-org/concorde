@@ -88,6 +88,9 @@ impl Language {
 enum Stemmer {
     Ported(rust_stemmers::Stemmer),
     Indonesian,
+    /// The first `n` characters: no language's stemmer, a probe of how much conflating
+    /// inflections could win where no stemmer exists yet.
+    Truncate(usize),
 }
 
 impl Stemmer {
@@ -95,6 +98,12 @@ impl Stemmer {
         match self {
             Self::Ported(stemmer) => stemmer.stem(word),
             Self::Indonesian => concorde_stem::indonesian(word),
+            Self::Truncate(n) => std::borrow::Cow::Borrowed(
+                word.char_indices()
+                    .nth(*n)
+                    .and_then(|(end, _)| word.get(..end))
+                    .unwrap_or(word),
+            ),
         }
     }
 }
@@ -108,6 +117,9 @@ pub enum Stemming {
     /// The language's Snowball stemmer (Porter2 for English); none when Snowball has no
     /// stemmer for it.
     Snowball,
+    /// Every word cut to its first `n` characters, whatever the language: a probe of what a
+    /// stemmer could win for a language without one, not a production analyzer.
+    Truncate(u8),
 }
 
 /// Which forms of a stemmed word a [`WordAnalyzer`] emits.
@@ -301,6 +313,18 @@ impl WordOptions {
                     Forms::StemAndSurfaceField => "+surface",
                 },
             ],
+            Stemming::Truncate(n) => [
+                match n {
+                    4 => "+trunc4",
+                    5 => "+trunc5",
+                    _ => "+trunc6",
+                },
+                match self.forms {
+                    Forms::Stem => "",
+                    Forms::SurfaceAndStem => "+dual",
+                    Forms::StemAndSurfaceField => "+surface",
+                },
+            ],
         };
         let fold = match self.diacritics {
             Diacritics::Keep => "",
@@ -379,6 +403,7 @@ impl WordAnalyzer {
         let stemmer = match options.stemming {
             Stemming::None => None,
             Stemming::Snowball => language.stemmer(),
+            Stemming::Truncate(n) => Some(Stemmer::Truncate(usize::from(n))),
         };
         let stops = match options.stop_words {
             StopWords::Keep => HashSet::new(),
@@ -727,6 +752,19 @@ mod tests {
         );
         // No Snowball stemmer for Korean: words stay as they are.
         assert_eq!(analyze("ko", stemmed, "running"), ["running"]);
+    }
+
+    #[test]
+    fn truncation_cuts_characters_in_every_language() {
+        let cut = WordOptions::plain().with_stemming(Stemming::Truncate(5));
+        assert_eq!(analyze("pl", cut, "kotami kot"), ["kotam", "kot"]);
+        // Characters, not bytes: Devanagari vowel signs count as characters.
+        assert_eq!(analyze("hi", cut, "किताबें"), ["किताब"]);
+        let named = WordAnalyzer::new(
+            Language::new("pl"),
+            cut.with_forms(Forms::StemAndSurfaceField),
+        );
+        assert_eq!(named.name(), "words+trunc5+surface");
     }
 
     #[test]
