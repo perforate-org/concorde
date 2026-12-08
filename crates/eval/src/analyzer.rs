@@ -15,6 +15,7 @@ pub use words::{
 
 use crate::error::EvalError;
 use concorde_segment::Share;
+use std::collections::HashSet;
 
 /// Turns text into the units an engine indexes and looks up.
 ///
@@ -31,6 +32,17 @@ pub trait Analyzer {
     /// [`EvalError::Engine`] when the analyzer cannot take `text` (a dictionary analyzer's line
     /// bound, say).
     fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError>;
+
+    /// The units of `query` that stand for its stop words alone: a search leaves them out
+    /// unless nothing else remains. None by default.
+    ///
+    /// # Errors
+    ///
+    /// As [`Analyzer::analyze`].
+    fn stop_units(&self, query: &str) -> Result<HashSet<String>, EvalError> {
+        let _ = query;
+        Ok(HashSet::new())
+    }
 
     /// How common `unit`, of a query, may be before a search leaves it out
     /// (`concorde_segment::Word::Weak`), when it says little beside the other units the
@@ -49,6 +61,10 @@ impl<A: Analyzer + ?Sized> Analyzer for &A {
 
     fn analyze(&self, text: &str) -> Result<Vec<String>, EvalError> {
         (**self).analyze(text)
+    }
+
+    fn stop_units(&self, query: &str) -> Result<HashSet<String>, EvalError> {
+        (**self).stop_units(query)
     }
 
     fn weakness(&self, unit: &str) -> Option<Share> {

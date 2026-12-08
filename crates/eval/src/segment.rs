@@ -12,9 +12,13 @@ use crate::inverted::{distinct_units, engine};
 use crate::retriever::{Footprint, Retriever};
 use concorde_rank::{B, Bm25Params, K1};
 use concorde_segment::{
-    DeletedDocs, Edits, FieldId, FieldSpec, Fuzzy, Schema, Segment, SegmentWriter, View, Word,
-    WordQuery, search_words,
+    DeletedDocs, Edits, FieldId, FieldSpec, Fuzzy, Schema, Segment, SegmentWriter, Share, View,
+    Word, WordQuery, search_words,
 };
+
+/// How common a query's stop word ([`Analyzer::stop_units`]) may be and still count: not at
+/// all, so it counts only when nothing else remains.
+const STOP_WORDS: Share = Share::percent(0);
 
 /// The one field.
 const BODY: FieldId = FieldId::new(0);
@@ -117,15 +121,17 @@ impl<A: Analyzer> Retriever for SegmentIndex<A> {
         };
         let units = distinct_units(&self.analyzer, query)?;
         let last = self.analyzer.analyze(query)?.pop();
+        let stops = self.analyzer.stop_units(query)?;
         let words = units.iter().map(|unit| match self.expansion {
             Expansion::Fuzzy => auto_edits(unit.chars().count())
                 .map_or(Word::Exact(unit.as_bytes()), |edits| {
                     Word::Fuzzy(Fuzzy::new(unit, edits))
                 }),
             Expansion::Prefix if last.as_ref() == Some(unit) => Word::Prefix(unit.as_bytes()),
-            Expansion::Exact | Expansion::Prefix => self
-                .analyzer
-                .weakness(unit)
+            Expansion::Exact | Expansion::Prefix => stops
+                .contains(unit)
+                .then_some(STOP_WORDS)
+                .or_else(|| self.analyzer.weakness(unit))
                 .map_or(Word::Exact(unit.as_bytes()), |share| {
                     Word::Weak(unit.as_bytes(), share)
                 }),
@@ -192,5 +198,22 @@ mod tests {
             index(Expansion::Prefix).name(),
             "concorde/simple/segment+prefix(k1=1.2,b=0.75)"
         );
+    }
+
+    /// Weak stop words stay in the index: a query leaves them out beside other words, and
+    /// counts them when nothing else remains.
+    #[test]
+    fn weak_stop_words_count_only_alone() {
+        use crate::analyzer::{Language, StopWords, WordAnalyzer, WordOptions};
+        let analyzer = WordAnalyzer::new(
+            Language::new("en"),
+            WordOptions::plain().with_stop_words(StopWords::Weak),
+        );
+        let mut index = SegmentIndex::new(analyzer, (1.2, 0.75), Expansion::Exact).unwrap();
+        index
+            .index(&docs(&["the who", "the graph", "a graph of the graphs"]))
+            .unwrap();
+        assert_eq!(index.search("the graph", 10).unwrap(), [1, 2]);
+        assert_eq!(index.search("the who", 10).unwrap(), [0, 1, 2]);
     }
 }

@@ -30,7 +30,8 @@
 //!   dataset language's lemma table `{code}.tsv` (form, tab, lemma; simplemma's) in `--lemmas
 //!   DIR` (`CONCORDE_LEMMAS`), keeping a word it lacks, `+lemma4` cutting such a word to 4
 //!   characters; Bulgarian's `+snowball` is Lucene's light stemmer; `+fold` drops
-//!   diacritics, `+stop` the language's Snowball stop list, `+elision` the elided article in
+//!   diacritics, `+stop` the language's Snowball stop list (`+weakstop` keeps it in documents and
+//!   leaves it out of a query beside other words, under `segment` scoring), `+elision` the elided article in
 //!   front of a French or Italian word (`l'homme` → `homme`, as Lucene does), `+hangul` cuts Hangul into syllable bigrams.
 //!   `+kodic` analyzes Hangul words with the compiled mecab-ko-dic in `--kodic DIR`
 //!   (`MORPH_DICT_KODIC` when the flag is absent) under Gleaph's Korean profile; `+kodic+bigram`
@@ -65,7 +66,7 @@ use concorde_eval::{
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball|+snowball3|+trunc4|+trunc5|+trunc6|+lemma|+lemma4[+dual|+surface]][+stop][+hangul|+kodic[+bigram]][+thdic[+bigram]][+zhdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--zhdic DIR] [--lemmas DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] [--expand exact,fuzzy,prefix] [--perturb none,typo,truncate] DATASET_DIR...";
+const USAGE: &str = "usage: concorde-eval [--split NAME] [--scoring tf-sum,bm25,rank-bm25] [--k1 X] [--b X] [--analyzer simple,words[+fold][+elision][+snowball|+snowball3|+trunc4|+trunc5|+trunc6|+lemma|+lemma4[+dual|+surface]][+stop|+weakstop][+hangul|+kodic[+bigram]][+thdic[+bigram]][+zhdic[+bigram]],ipadic-lemma,ipadic-surface,ipadic-lemma+surface[+bigram]] [--ipadic DIR] [--kodic DIR] [--thdic DIR] [--zhdic DIR] [--lemmas DIR] [--language CODE] [--passes N] [--json PATH] [--trec DIR] [--expand exact,fuzzy,prefix] [--perturb none,typo,truncate] DATASET_DIR...";
 
 /// A scoring named on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -222,7 +223,7 @@ fn analyzers(list: &str) -> Result<Vec<AnalyzerChoice>, String> {
         .collect()
 }
 
-/// `words` modifiers: `+fold`, `+snowball` with `+dual` or `+surface`, `+stop`, `+elision`, `+hangul` or
+/// `words` modifiers: `+fold`, `+snowball` with `+dual` or `+surface`, `+stop` or `+weakstop`, `+elision`, `+hangul` or
 /// `+kodic`, `+thdic` and `+zhdic`; a `+bigram` adds bigrams to the dictionary named just before it.
 fn words(rest: &str) -> Result<WordOptions, String> {
     let mut options = WordOptions::plain();
@@ -240,6 +241,7 @@ fn words(rest: &str) -> Result<WordOptions, String> {
             "dual" => options.with_forms(Forms::SurfaceAndStem),
             "surface" => options.with_forms(Forms::StemAndSurfaceField),
             "stop" => options.with_stop_words(StopWords::Drop),
+            "weakstop" => options.with_stop_words(StopWords::Weak),
             "elision" => options.with_elision(Elision::Strip),
             "hangul" => options.with_hangul(Hangul::Bigrams),
             "kodic" => options.with_hangul(Hangul::Dictionary(SyllableBigrams::Without)),
