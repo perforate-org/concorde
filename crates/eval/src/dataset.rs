@@ -338,7 +338,7 @@ impl Perturbation {
             letters.chars().count() >= 4 && letters.chars().all(is_spaced_letter)
         };
         let fitting: Vec<usize> = (0..words.len())
-            .filter(|&at| words.get(at).is_some_and(&fits))
+            .filter(|&at| words.get(at).is_some_and(fits))
             .collect();
         let target = match self {
             Self::Typo => usize::try_from(
