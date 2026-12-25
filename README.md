@@ -66,7 +66,7 @@ wire layout byte for byte.
 
 [`concorde-segment`](crates/segment/README.md) stores an index as immutable segments: one byte
 image per segment, searched together with BM25 and merged with deleted documents dropped. Gleaph
-and OleaphDB keep the same images in their own storage.
+and Oleaph DB keep the same images in their own storage.
 
 `crates/eval` measures ranking quality and cost on a mixed English and Japanese
 dataset suite (`just fetch-datasets`, then `just eval`); see its

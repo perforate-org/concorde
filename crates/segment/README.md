@@ -7,7 +7,7 @@ impact table, the documents' keys, and each field's exact lengths and one-byte n
 An index built on it is a list of segments, a set of deleted docids per segment, and the documents
 not yet written to one. The crate does not decide where those live: the images can be files or a
 run of stable-memory pages, and the list, the deletions and the unwritten documents a key-value
-store or a few cells. Gleaph's text canister and OleaphDB use the same images.
+store or a few cells. Gleaph's text canister and Oleaph DB use the same images.
 
 - `SegmentWriter` writes analyzed `Document`s (a key and units per field) as an image. Docids
   follow key order, so a key's docid is a binary search and a merge renumbers monotonically.
