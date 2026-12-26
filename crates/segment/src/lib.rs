@@ -15,6 +15,9 @@
 //!   `concorde-rank`, summing statistics over the segments, deleted documents included;
 //!   [`search_phrase()`] ranks those holding every [`Phrase`] of a [`PhraseQuery`], whose other
 //!   terms add to the score without filtering.
+//!   [`search_fields()`] ranks by several fields at once, for terms the caller chose and weighed
+//!   (from [`terms_matching()`], say), and [`best_in_runs()`] finds the best document of each
+//!   given run of docids.
 //! - [`merge()`] writes the live documents of several segments as one, byte for byte the image the
 //!   writer gives for them. [`Merge`] does it a step at a time into a [`Spool`], and saves where
 //!   it stands between steps so a restart takes it up again.
@@ -88,8 +91,9 @@ pub use field::{
 pub use postings::{DeletedDocs, Deletions, ListReader, PositionLists};
 pub use read::{FieldStats, Segment, TermPostings};
 pub use search::{
-    Edits, Expansions, Found, Fuzzy, Phrase, PhraseError, PhraseQuery, Share, View, Word,
-    WordQuery, search, search_phrase, search_words,
+    Edits, Expansions, FieldPart, Found, Fuzzy, Matched, Phrase, PhraseError, PhraseQuery, Run,
+    Share, Term, View, Word, WordQuery, best_in_runs, search, search_fields, search_phrase,
+    search_words, terms_matching,
 };
 pub use source::{Source, Spool, Stream};
 pub use write::merge::{Merge, Progress, merge};

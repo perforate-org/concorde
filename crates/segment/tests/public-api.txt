@@ -143,6 +143,10 @@ pub struct concorde_segment::FieldId(_)
 impl concorde_segment::FieldId
 pub const fn concorde_segment::FieldId::get(self) -> u16
 pub const fn concorde_segment::FieldId::new(u16) -> Self
+pub struct concorde_segment::FieldPart
+impl concorde_segment::FieldPart
+pub const fn concorde_segment::FieldPart::counting(self, u32, u32) -> Self
+pub const fn concorde_segment::FieldPart::new(concorde_segment::FieldId) -> Self
 pub struct concorde_segment::FieldSpec
 impl concorde_segment::FieldSpec
 pub const fn concorde_segment::FieldSpec::analyzer(self) -> concorde_segment::Analyzer
@@ -198,6 +202,11 @@ pub fn concorde_segment::Key::hash<H: core::hash::Hasher>(&self, &mut H)
 impl core::ops::deref::Deref for concorde_segment::Key
 pub type concorde_segment::Key::Target = [u8]
 pub fn concorde_segment::Key::deref(&self) -> &[u8]
+pub struct concorde_segment::Matched
+impl concorde_segment::Matched
+pub const fn concorde_segment::Matched::df(&self) -> u64
+pub const fn concorde_segment::Matched::edits(&self) -> u8
+pub fn concorde_segment::Matched::term(&self) -> &[u8]
 pub struct concorde_segment::Merge
 impl concorde_segment::Merge
 pub fn concorde_segment::Merge::from_state(&[u8]) -> core::result::Result<Self, concorde_segment::MergeError>
@@ -223,6 +232,9 @@ impl<'a> concorde_segment::PositionLists<'a>
 pub fn concorde_segment::PositionLists<'a>::get(&self, u32, &mut alloc::vec::Vec<u32>) -> core::result::Result<(), concorde_segment::CorruptSegment>
 pub const fn concorde_segment::PositionLists<'a>::is_empty(&self) -> bool
 pub const fn concorde_segment::PositionLists<'a>::len(&self) -> u32
+pub struct concorde_segment::Run
+impl concorde_segment::Run
+pub const fn concorde_segment::Run::new(usize, core::ops::range::Range<u32>) -> Self
 pub struct concorde_segment::Schema
 impl concorde_segment::Schema
 pub fn concorde_segment::Schema::fields(&self) -> &[concorde_segment::FieldSpec]
@@ -264,6 +276,11 @@ pub struct concorde_segment::Stream(_)
 impl concorde_segment::Stream
 pub const concorde_segment::Stream::IMAGE: Self
 pub const fn concorde_segment::Stream::get(self) -> u32
+pub struct concorde_segment::Term<'q>
+impl<'q> concorde_segment::Term<'q>
+pub const fn concorde_segment::Term<'q>::as_common_as(self, u64) -> Self
+pub const fn concorde_segment::Term<'q>::counting(self, u32, u32) -> Self
+pub const fn concorde_segment::Term<'q>::new(&'q [u8]) -> Self
 pub struct concorde_segment::TermPostings<'s>
 impl<'s> concorde_segment::TermPostings<'s>
 pub const fn concorde_segment::TermPostings<'s>::df(&self) -> u32
@@ -307,7 +324,10 @@ pub fn &S::size(&self) -> usize
 pub trait concorde_segment::Spool
 pub fn concorde_segment::Spool::read(&self, concorde_segment::Stream, u64, usize) -> alloc::borrow::Cow<'_, [u8]>
 pub fn concorde_segment::Spool::write(&mut self, concorde_segment::Stream, u64, &[u8]) -> core::result::Result<(), concorde_segment::SpoolError>
+pub fn concorde_segment::best_in_runs<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &[concorde_segment::Term<'_>], concorde_rank::bm25::Bm25Params, &[concorde_segment::Run]) -> core::result::Result<alloc::vec::Vec<core::option::Option<u32>>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::merge<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>]) -> core::result::Result<alloc::vec::Vec<u8>, concorde_segment::MergeError>
 pub fn concorde_segment::search<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &[&[u8]], concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::search_fields<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], &[concorde_segment::FieldPart], &[concorde_segment::Term<'_>], concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::search_phrase<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &concorde_segment::PhraseQuery, concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::PhraseError>
 pub fn concorde_segment::search_words<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, &concorde_segment::WordQuery, concorde_rank::bm25::Bm25Params, usize) -> core::result::Result<alloc::vec::Vec<concorde_segment::Found>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::terms_matching<S: concorde_segment::Source>(&[concorde_segment::View<'_, S>], concorde_segment::FieldId, concorde_segment::Word<'_>, concorde_segment::Expansions) -> core::result::Result<alloc::vec::Vec<concorde_segment::Matched>, concorde_segment::CorruptSegment>

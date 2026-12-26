@@ -30,3 +30,6 @@ name = "segment"
 
 [[test]]
 name = "public_api"
+
+[[test]]
+name = "fields"
