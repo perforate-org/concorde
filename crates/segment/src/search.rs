@@ -9,10 +9,12 @@
 //! read only for the hits returned.
 
 mod expand;
+mod fields;
 mod fuzzy;
 mod phrase;
 
-pub use expand::{Expansions, Fuzzy, Share, Word, WordQuery};
+pub use expand::{Expansions, Fuzzy, Matched, Share, Word, WordQuery, terms_matching};
+pub use fields::{FieldPart, Run, Term, best_in_runs, search_fields};
 pub use fuzzy::Edits;
 
 pub use phrase::{Phrase, PhraseError, PhraseQuery, search_phrase};
@@ -23,7 +25,6 @@ use crate::field::{FieldId, FieldSpec, LengthNorms};
 use crate::postings::{Deletions, LiveReader};
 use crate::read::{FieldStats, Segment, TermPostings};
 use crate::source::Source;
-use alloc::borrow::Cow;
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use concorde_index::{QueryList, topk_disjunctive_at_least};
@@ -151,12 +152,23 @@ pub fn search_words<S: Source>(
     }
     let stats = collection(views, field);
     let bm25 = Bm25::new(params_for(spec, params), stats);
-    let (found_terms, weights) = expand::resolve(views, field, query, (&bm25, stats.docs()))?;
-    let query = Query {
+    let (postings, weights) = expand::resolve(views, field, query, (&bm25, stats.docs()))?;
+    let part = QueryPart {
         field,
+        bm25,
         weights,
-        bm25: &bm25,
+        postings,
     };
+    rank_together(views, &[part], k)
+}
+
+/// The `k` live documents of `views` that score best for `parts` together, best first (score
+/// descending, then key ascending).
+fn rank_together<S: Source>(
+    views: &[View<'_, S>],
+    parts: &[QueryPart<'_>],
+    k: usize,
+) -> Result<Vec<Found>, CorruptSegment> {
     let mut ranked: Vec<Ranked> = Vec::new();
     // Largest segments first: they raise the floor soonest, so smaller ones prune more.
     let mut order: Vec<usize> = (0..views.len()).collect();
@@ -168,11 +180,11 @@ pub fn search_words<S: Source>(
     });
     let mut floor = 0;
     for at in order {
-        let (Some(view), Some(postings)) = (views.get(at), found_terms.get(at)) else {
+        let Some(view) = views.get(at) else {
             continue;
         };
         // Best first, so ties come in docid order: the merge keeps `ranked` in its final order.
-        let hits = query.rank(view, postings, k, floor)?;
+        let hits = rank(view, at, parts, (k, floor))?;
         ranked = merged(
             ranked,
             hits.into_iter().map(|hit| Ranked {
@@ -201,15 +213,13 @@ impl Ranked {
     }
 }
 
-/// `ranked` and `hits`, both in [`Ranked::order`], merged in that order.
 /// Each view's postings of each of `terms` in `field` (`None` where its segment lacks the
-/// term), and each term's BM25 weight from its document frequency summed over the views.
+/// term), and how many documents hold each term, summed over the views.
 fn term_postings<'s, S: Source>(
     views: &[View<'s, S>],
     field: FieldId,
     terms: &[&[u8]],
-    bm25: &Bm25,
-) -> Result<TermsAndWeights<'s>, CorruptSegment> {
+) -> Result<(PostingsByView<'s>, Vec<u64>), CorruptSegment> {
     let found = views
         .iter()
         .map(|view| {
@@ -219,26 +229,27 @@ fn term_postings<'s, S: Source>(
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let weights = (0..terms.len())
+    let dfs = (0..terms.len())
         .map(|at| {
-            let df = found
-                .iter()
-                .fold(0u64, |sum, segment: &Vec<Option<TermPostings<'s>>>| {
-                    let df = segment
-                        .get(at)
-                        .and_then(Option::as_ref)
-                        .map_or(0, TermPostings::df);
-                    sum.saturating_add(u64::from(df))
-                });
-            bm25.weight(df)
+            found.iter().fold(0u64, |sum, segment: &Vec<_>| {
+                let df = segment
+                    .get(at)
+                    .and_then(Option::as_ref)
+                    .map_or(0, TermPostings::df);
+                sum.saturating_add(u64::from(df))
+            })
         })
         .collect();
-    Ok((found, weights))
+    Ok((found, dfs))
 }
 
-/// What [`term_postings`] finds: by view, by term, and each term's weight.
-type TermsAndWeights<'s> = (Vec<Vec<Option<TermPostings<'s>>>>, Vec<TermWeight>);
+/// The postings of a query's terms: by view, then by term.
+type PostingsByView<'s> = Vec<Vec<Option<TermPostings<'s>>>>;
 
+/// The postings of a query's terms, and each term's weight.
+type TermsAndWeights<'s> = (PostingsByView<'s>, Vec<TermWeight>);
+
+/// `ranked` and `hits`, both in [`Ranked::order`], merged in that order.
 fn merged(ranked: Vec<Ranked>, hits: impl ExactSizeIterator<Item = Ranked>) -> Vec<Ranked> {
     let mut out = Vec::with_capacity(ranked.len().saturating_add(hits.len()));
     let mut left = ranked.into_iter().peekable();
@@ -407,42 +418,47 @@ fn collection<S: Source>(views: &[View<'_, S>], field: FieldId) -> CollectionSta
     })
 }
 
-/// What every segment of one query shares: the field, each term's weight from its document
-/// frequency over all segments, and BM25's length factors.
-struct Query<'q> {
+/// What a query asks of one field: its terms, each with its weight from its document frequency
+/// over all segments and its postings by view, and BM25's length factors there.
+struct QueryPart<'s> {
     field: FieldId,
+    bm25: Bm25,
     weights: Vec<TermWeight>,
-    bm25: &'q Bm25,
+    postings: PostingsByView<'s>,
 }
 
-impl Query<'_> {
-    /// The best `k` live documents of one segment scoring at least `floor`; `postings` are the
-    /// query terms' postings there, in query order.
-    fn rank<S: Source>(
-        &self,
-        view: &View<'_, S>,
-        postings: &[Option<TermPostings<'_>>],
-        k: usize,
-        floor: u32,
-    ) -> Result<Vec<concorde_index::Hit>, CorruptSegment> {
-        let norms = view.segment.norms(self.field);
-        let present: Vec<(&TermPostings<'_>, TermWeight)> = postings
-            .iter()
+impl<'s> QueryPart<'s> {
+    /// The terms the segment of view `at` has: their postings there and their weights.
+    fn present(&self, at: usize) -> impl Iterator<Item = (&TermPostings<'s>, TermWeight)> {
+        let postings = self.postings.get(at).into_iter().flatten();
+        postings
             .zip(&self.weights)
-            .filter_map(|(postings, &weight)| postings.as_ref().map(|postings| (postings, weight)))
-            .collect();
-        let tables: Vec<Cow<'_, [u8]>> = present
-            .iter()
-            .map(|(postings, _)| postings.impacts(norms))
-            .collect::<Result<_, _>>()?;
-        let mut lists = Vec::with_capacity(present.len());
-        for ((postings, weight), table) in present.iter().zip(&tables) {
-            let reader = LiveReader::new(postings.reader()?, view.deleted);
-            let scorer = self
-                .bm25
-                .scorer(*weight, Norms::new(norms), Impacts::new(table)?);
-            lists.push(QueryList::new(reader, scorer));
-        }
-        Ok(topk_disjunctive_at_least(&mut lists, k, floor)?)
+            .filter_map(|(postings, &weight)| Some((postings.as_ref()?, weight)))
     }
+}
+
+/// The best `k` live documents of `view`, which is at `at`, scoring at least `floor` for `parts`
+/// together.
+fn rank<S: Source>(
+    view: &View<'_, S>,
+    at: usize,
+    parts: &[QueryPart<'_>],
+    (k, floor): (usize, u32),
+) -> Result<Vec<concorde_index::Hit>, CorruptSegment> {
+    let mut present = Vec::new();
+    for part in parts {
+        let norms = view.segment.norms(part.field);
+        for (postings, weight) in part.present(at) {
+            present.push((part, norms, postings, weight, postings.impacts(norms)?));
+        }
+    }
+    let mut lists = Vec::with_capacity(present.len());
+    for (part, norms, postings, weight, table) in &present {
+        let reader = LiveReader::new(postings.reader()?, view.deleted);
+        let scorer = part
+            .bm25
+            .scorer(*weight, Norms::new(norms), Impacts::new(table)?);
+        lists.push(QueryList::new(reader, scorer));
+    }
+    Ok(topk_disjunctive_at_least(&mut lists, k, floor)?)
 }

@@ -337,6 +337,65 @@ pub(super) fn resolve<'s, S: Source>(
     Ok((postings, weights))
 }
 
+/// A term a [`Word`] matches: see [`terms_matching`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Matched {
+    term: Vec<u8>,
+    edits: u8,
+    df: u64,
+}
+
+impl Matched {
+    /// The term.
+    #[must_use]
+    pub fn term(&self) -> &[u8] {
+        &self.term
+    }
+
+    /// How many edits it is from a fuzzy word; 0 for any other word.
+    #[must_use]
+    pub const fn edits(&self) -> u8 {
+        self.edits
+    }
+
+    /// How many documents hold it, over the views, deleted ones included.
+    #[must_use]
+    pub const fn df(&self) -> u64 {
+        self.df
+    }
+}
+
+/// The terms in `field` of `views` that `word` [matches](Word::matches), for a caller that
+/// weighs them itself.
+///
+/// They come fewest edits first, then the most documents, then byte order, at most
+/// `expansions` of them. A fuzzy word matches every term within its edits, itself included, not
+/// only its nearest as in a [`WordQuery`].
+///
+/// # Errors
+///
+/// [`CorruptSegment`] when a dictionary block it reads is damaged.
+pub fn terms_matching<S: Source>(
+    views: &[View<'_, S>],
+    field: FieldId,
+    word: Word<'_>,
+    expansions: Expansions,
+) -> Result<Vec<Matched>, CorruptSegment> {
+    let found = match word {
+        Word::Fuzzy(fuzzy) => expand(views, field, fuzzy.from, || FuzzyWalk::new(fuzzy))?,
+        Word::Exact(_) | Word::Weak(..) | Word::Prefix(_) => candidates(views, field, word)?,
+    };
+    Ok(keep(found, expansions)
+        .into_iter()
+        .filter(|found| found.df > 0)
+        .map(
+            |Candidate {
+                 term, edits, df, ..
+             }| Matched { term, edits, df },
+        )
+        .collect())
+}
+
 /// The terms `word` may stand for in `field` of `views`.
 fn candidates<S: Source>(
     views: &[View<'_, S>],

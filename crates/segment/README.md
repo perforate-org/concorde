@@ -27,6 +27,10 @@ store or a few cells. Gleaph's text canister and Oleaph DB use the same images.
   for the hits returned, a segment at a time. A segment's `Deletions` answer runs of live
   docids, so a reader checks most postings with one comparison and jumps over runs of deleted
   ones (everything but a few candidates) with the list's skip index.
+- `search_fields` ranks by several fields at once, each with its share of the score, for terms the
+  caller chose and weighed; `terms_matching` lists the dictionary's terms that a prefix or a
+  misspelt word may stand for, to choose from. `best_in_runs` finds the best document in each run
+  of docids: the piece of a text that answers a query, where a text is cut into documents.
 - `merge` writes the live documents of several segments as one. The result is byte for byte the
   image `SegmentWriter` writes for those documents; when two inputs hold a live document with the
   same key, the newer input's wins.
