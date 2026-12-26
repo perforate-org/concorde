@@ -246,7 +246,8 @@ proptest! {
     #[test]
     fn matching_terms_come_with_their_edits_and_documents(
         docs in segments(),
-        word in "[a-c]{1,3}",
+        // A `d` is in no document.
+        word in "[a-d]{1,3}",
         kind in 0u8..4,
         limit in 1u16..20,
     ) {
