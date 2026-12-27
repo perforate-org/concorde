@@ -29,6 +29,15 @@ pub trait Deletions {
     fn is_deleted(&self, docid: u32) -> bool {
         self.live_run(docid).is_none_or(|run| *run.start() != docid)
     }
+
+    /// Which of the 64 docids from `first` on, a multiple of 64, are live: the lowest bit says
+    /// it of `first`.
+    ///
+    /// Readers that visit every live docid ask this, as scattered ones make for short runs.
+    fn live_word(&self, first: u32) -> u64 {
+        let live = |bit| u64::from(!self.is_deleted(first.saturating_add(bit)));
+        (0..64).map(|bit| live(bit) << bit).sum()
+    }
 }
 
 /// A set of deleted docids as a bitset.
@@ -118,6 +127,11 @@ impl Deletions for DeletedDocs {
     fn is_deleted(&self, docid: u32) -> bool {
         let (word, bit) = locate(docid);
         self.words.get(word).is_some_and(|bits| bits & bit != 0)
+    }
+
+    fn live_word(&self, first: u32) -> u64 {
+        let (word, _) = locate(first);
+        self.words.get(word).map_or(u64::MAX, |bits| !bits)
     }
 }
 
@@ -261,6 +275,20 @@ mod tests {
         // The trait's own test of one docid.
         let allowed = Allowed(alloc::vec![7]);
         assert!(!allowed.is_deleted(7) && allowed.is_deleted(6) && allowed.is_deleted(8));
+    }
+
+    #[test]
+    fn a_word_tells_which_of_its_docids_are_live() {
+        let docids = [64, 70, 127, 200];
+        let deleted: DeletedDocs = (0..256).filter(|n| !docids.contains(n)).collect();
+        let allowed = Allowed(docids.to_vec());
+        let second = 1 | 1 << 6 | 1 << 63;
+        for (first, word) in [(0, 0), (64, second), (128, 0), (192, 1 << 8)] {
+            assert_eq!(deleted.live_word(first), word, "{first}");
+            assert_eq!(allowed.live_word(first), word, "{first}");
+        }
+        assert_eq!(deleted.live_word(256), u64::MAX);
+        assert_eq!(allowed.live_word(256), 0);
     }
 
     #[test]

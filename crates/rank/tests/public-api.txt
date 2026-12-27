@@ -69,7 +69,7 @@ pub const fn concorde_rank::K1::from_thousandths(u32) -> Self
 pub const fn concorde_rank::K1::thousandths(self) -> u32
 pub struct concorde_rank::Norms<'a>
 impl<'a> concorde_rank::Norms<'a>
-pub fn concorde_rank::Norms<'a>::collection(self, core::ops::range::Range<u32>) -> concorde_rank::CollectionStats
+pub fn concorde_rank::Norms<'a>::collection(self, impl core::iter::traits::collect::IntoIterator<Item = u32>) -> concorde_rank::CollectionStats
 pub fn concorde_rank::Norms<'a>::get(self, u32) -> concorde_rank::FieldNorm
 pub const fn concorde_rank::Norms<'a>::new(&'a [u8]) -> Self
 pub struct concorde_rank::TermWeight(_)

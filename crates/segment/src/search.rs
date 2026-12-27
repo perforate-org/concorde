@@ -11,12 +11,15 @@
 //! A view may be of [some documents that follow one another](View::within) alone, which are then
 //! the whole collection as far as the query can tell: no other document of the segment moves a
 //! score, an expansion or the order. Keys sharing a prefix follow one another, so one segment may
-//! hold the documents of many owners and answer each as if it held theirs only.
+//! hold the documents of many owners and answer each as if it held theirs only. A view may also be
+//! [without some documents](View::without), wherever they lie, which then leave no trace in the
+//! answer either: what the one who asks may not see shows in no score.
 
 mod expand;
 mod fields;
 mod fuzzy;
 mod phrase;
+mod seen;
 
 pub use expand::{Expansions, Fuzzy, Matched, Share, Word, WordQuery, terms_matching};
 pub use fields::{FieldPart, Run, Term, best_in_runs, search_fields};
@@ -32,40 +35,17 @@ use crate::read::{FieldStats, Segment, TermPostings};
 use crate::source::Source;
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
-use concorde_index::{PostingReader as _, QueryList, topk_disjunctive_at_least};
+use concorde_index::{QueryList, topk_disjunctive_at_least};
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, Impacts, Norms, TermWeight};
 use core::cmp::Reverse;
-use core::ops::{Range, RangeInclusive};
+use core::ops::Range;
+use seen::Seen;
 
 /// One segment as a query sees it: its image, its deleted documents, and which of the others it
 /// is asked of.
 pub struct View<'s, S> {
     segment: &'s Segment<S>,
     seen: Seen<'s>,
-}
-
-/// The documents of a segment a query sees.
-#[derive(Clone, Copy)]
-struct Seen<'s> {
-    deleted: &'s dyn Deletions,
-    /// The first docid of those it is asked of and the first after them; `None` for all.
-    within: Option<(u32, u32)>,
-}
-
-/// Those outside what the query is asked of count as deleted.
-impl Deletions for Seen<'_> {
-    fn live_run(&self, docid: u32) -> Option<RangeInclusive<u32>> {
-        let Some((start, end)) = self.within else {
-            return self.deleted.live_run(docid);
-        };
-        let last = end.checked_sub(1)?;
-        let from = docid.max(start);
-        if from > last {
-            return None;
-        }
-        let run = self.deleted.live_run(from)?;
-        (*run.start() <= last).then(|| *run.start()..=last.min(*run.end()))
-    }
 }
 
 impl<S> Clone for View<'_, S> {
@@ -90,10 +70,7 @@ impl<'s, S> View<'s, S> {
     pub fn new(segment: &'s Segment<S>, deleted: &'s dyn Deletions) -> Self {
         Self {
             segment,
-            seen: Seen {
-                deleted,
-                within: None,
-            },
+            seen: Seen::new(deleted),
         }
     }
 
@@ -107,10 +84,20 @@ impl<'s, S> View<'s, S> {
     #[must_use]
     pub const fn within(self, docids: &Range<u32>) -> Self {
         Self {
-            seen: Seen {
-                within: Some((docids.start, docids.end)),
-                ..self.seen
-            },
+            seen: self.seen.within(docids.start, docids.end),
+            ..self
+        }
+    }
+
+    /// It as if the segment held none of the documents that `hidden` calls deleted.
+    ///
+    /// Deleted documents are found no more, but count until their segment is merged; these do
+    /// not count either, as those outside [`Self::within`] do not, so nothing in an answer tells
+    /// that they are there. Counting takes the time that `within` says, less where few count.
+    #[must_use]
+    pub const fn without(self, hidden: &'s dyn Deletions) -> Self {
+        Self {
+            seen: self.seen.without(hidden),
             ..self
         }
     }
@@ -124,7 +111,7 @@ impl<'s, S> View<'s, S> {
     /// Whether `docid` is deleted.
     #[must_use]
     pub fn is_deleted(&self, docid: u32) -> bool {
-        self.seen.deleted.is_deleted(docid)
+        self.seen.deleted().is_deleted(docid)
     }
 }
 
@@ -132,27 +119,24 @@ impl<S: Source> View<'_, S> {
     /// What the view adds to the statistics of `field`.
     fn collection(&self, field: FieldId) -> CollectionStats {
         let docs = self.segment.doc_count();
-        let Some((start, end)) = self.seen.within else {
+        if self.seen.counted().are_all() {
             return self.segment.field(field).map_or_else(
                 || CollectionStats::new(u64::from(docs), 0),
                 FieldStats::collection,
             );
-        };
-        Norms::new(self.segment.norms(field)).collection(start..end.min(docs))
+        }
+        let norms = Norms::new(self.segment.norms(field));
+        let counted = self.seen.counted();
+        norms.collection(counted.docids(docs))
     }
 
     /// How many documents hold the term of `postings`, which are of the segment.
     fn df(&self, postings: &TermPostings<'_>) -> Result<u32, CorruptSegment> {
-        let Some((start, end)) = self.seen.within else {
+        let counted = self.seen.counted();
+        if counted.are_all() {
             return Ok(postings.df());
-        };
-        let mut reader = postings.reader()?;
-        let mut before = |docid| {
-            let reached = reader.advance(docid)?;
-            Ok::<_, CorruptSegment>(reached.map_or_else(|| reader.len(), |_| reader.pos()))
-        };
-        let first = before(start)?;
-        Ok(before(end.max(start))?.saturating_sub(first))
+        }
+        Ok(counted.of_list(postings.reader()?, self.segment.doc_count())?)
     }
 }
 

@@ -547,7 +547,7 @@ fn df_of<S: Source>(
     field: FieldId,
     lists: TermLists,
 ) -> Result<u32, CorruptSegment> {
-    if view.seen.within.is_none() {
+    if view.seen.counted().are_all() {
         return Ok(lists.df());
     }
     let held = postings_of(view, field, lists)?;
