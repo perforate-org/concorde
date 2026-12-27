@@ -454,10 +454,11 @@ fn exact<S: Source>(
         .iter()
         .map(|view| view.segment.term_lists(field, term))
         .collect::<Result<Vec<_>, _>>()?;
-    let df = lists
-        .iter()
-        .flatten()
-        .fold(0u64, |sum, lists| sum.saturating_add(u64::from(lists.df())));
+    let mut df = 0_u64;
+    for (view, lists) in views.iter().zip(&lists) {
+        let held = lists.map_or(Ok(0), |lists| df_of(view, field, lists))?;
+        df = df.saturating_add(u64::from(held));
+    }
     Ok(alloc::vec![Candidate {
         term: term.to_vec(),
         edits: 0,
@@ -478,13 +479,17 @@ fn expand<S: Source, W: TermWalk + Collected>(
         let mut walker = walk();
         view.segment.walk_terms(field, from, &mut walker)?;
         for (term, edits, lists) in walker.into_terms() {
+            let df = df_of(view, field, lists)?;
+            if df == 0 {
+                continue;
+            }
             let entry = found.entry(term.clone()).or_insert_with(|| Candidate {
                 term,
                 edits,
                 df: 0,
                 lists: views.iter().map(|_| None).collect(),
             });
-            entry.df = entry.df.saturating_add(u64::from(lists.df()));
+            entry.df = entry.df.saturating_add(u64::from(df));
             if let Some(slot) = entry.lists.get_mut(at) {
                 *slot = Some(lists);
             }
@@ -534,6 +539,19 @@ fn postings_of<'s, S: Source>(
         .field(field)
         .map(|stats| view.segment.postings_of(lists, stats.spec()))
         .transpose()
+}
+
+/// How many documents `view` is asked of hold the term of `field` at `lists`, deleted or not.
+fn df_of<S: Source>(
+    view: &View<'_, S>,
+    field: FieldId,
+    lists: TermLists,
+) -> Result<u32, CorruptSegment> {
+    if view.seen.within.is_none() {
+        return Ok(lists.df());
+    }
+    let held = postings_of(view, field, lists)?;
+    held.map_or(Ok(0), |held| view.df(&held))
 }
 
 /// A walk that hands over the terms it collected, each with its edits.

@@ -243,6 +243,7 @@ pub struct concorde_segment::Segment<S>
 impl<S: concorde_segment::Source> concorde_segment::Segment<S>
 pub const fn concorde_segment::Segment<S>::doc_count(&self) -> u32
 pub fn concorde_segment::Segment<S>::docid(&self, &[u8]) -> core::result::Result<core::option::Option<u32>, concorde_segment::CorruptSegment>
+pub fn concorde_segment::Segment<S>::docids_between(&self, &[u8], core::option::Option<&[u8]>) -> core::result::Result<core::ops::range::Range<u32>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::docids_of<K: core::convert::AsRef<[u8]>>(&self, &[K]) -> core::result::Result<alloc::vec::Vec<core::option::Option<u32>>, concorde_segment::CorruptSegment>
 pub fn concorde_segment::Segment<S>::field(&self, concorde_segment::FieldId) -> core::option::Option<concorde_segment::FieldStats>
 pub fn concorde_segment::Segment<S>::key(&self, u32) -> core::result::Result<core::option::Option<concorde_segment::Key>, concorde_segment::CorruptSegment>
@@ -292,6 +293,7 @@ impl<'s, S> concorde_segment::View<'s, S>
 pub fn concorde_segment::View<'s, S>::is_deleted(&self, u32) -> bool
 pub fn concorde_segment::View<'s, S>::new(&'s concorde_segment::Segment<S>, &'s dyn concorde_segment::Deletions) -> Self
 pub const fn concorde_segment::View<'s, S>::segment(&self) -> &'s concorde_segment::Segment<S>
+pub const fn concorde_segment::View<'s, S>::within(self, &core::ops::range::Range<u32>) -> Self
 impl<S: core::fmt::Debug> core::fmt::Debug for concorde_segment::View<'_, S>
 pub fn concorde_segment::View<'_, S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<S> core::clone::Clone for concorde_segment::View<'_, S>

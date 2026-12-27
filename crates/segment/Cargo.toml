@@ -33,3 +33,6 @@ name = "public_api"
 
 [[test]]
 name = "fields"
+
+[[test]]
+name = "within"

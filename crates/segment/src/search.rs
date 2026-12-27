@@ -7,6 +7,11 @@
 //! so far as the floor, and the hits are merged by score and then key: docids follow key order
 //! within a segment, so that is the driver's own tie-break, extended across segments. Keys are
 //! read only for the hits returned.
+//!
+//! A view may be of [some documents that follow one another](View::within) alone, which are then
+//! the whole collection as far as the query can tell: no other document of the segment moves a
+//! score, an expansion or the order. Keys sharing a prefix follow one another, so one segment may
+//! hold the documents of many owners and answer each as if it held theirs only.
 
 mod expand;
 mod fields;
@@ -27,14 +32,40 @@ use crate::read::{FieldStats, Segment, TermPostings};
 use crate::source::Source;
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
-use concorde_index::{QueryList, topk_disjunctive_at_least};
+use concorde_index::{PostingReader as _, QueryList, topk_disjunctive_at_least};
 use concorde_rank::{B, Bm25, Bm25Params, CollectionStats, Impacts, Norms, TermWeight};
 use core::cmp::Reverse;
+use core::ops::{Range, RangeInclusive};
 
-/// One segment as a query sees it: its image and its deleted documents.
+/// One segment as a query sees it: its image, its deleted documents, and which of the others it
+/// is asked of.
 pub struct View<'s, S> {
     segment: &'s Segment<S>,
+    seen: Seen<'s>,
+}
+
+/// The documents of a segment a query sees.
+#[derive(Clone, Copy)]
+struct Seen<'s> {
     deleted: &'s dyn Deletions,
+    /// The first docid of those it is asked of and the first after them; `None` for all.
+    within: Option<(u32, u32)>,
+}
+
+/// Those outside what the query is asked of count as deleted.
+impl Deletions for Seen<'_> {
+    fn live_run(&self, docid: u32) -> Option<RangeInclusive<u32>> {
+        let Some((start, end)) = self.within else {
+            return self.deleted.live_run(docid);
+        };
+        let last = end.checked_sub(1)?;
+        let from = docid.max(start);
+        if from > last {
+            return None;
+        }
+        let run = self.deleted.live_run(from)?;
+        (*run.start() <= last).then(|| *run.start()..=last.min(*run.end()))
+    }
 }
 
 impl<S> Clone for View<'_, S> {
@@ -57,7 +88,31 @@ impl<'s, S> View<'s, S> {
     /// `segment` with `deleted` hidden.
     #[must_use]
     pub fn new(segment: &'s Segment<S>, deleted: &'s dyn Deletions) -> Self {
-        Self { segment, deleted }
+        Self {
+            segment,
+            seen: Seen {
+                deleted,
+                within: None,
+            },
+        }
+    }
+
+    /// It asked of `docids` alone, as if the segment held no others: they alone are found, and
+    /// make up the collection that BM25 weighs terms and lengths in and that words expand in
+    /// (deleted ones among them included, as ever).
+    ///
+    /// Their total length is that of their norms, which round long ones. A term's document
+    /// frequency is counted in its posting list, by its skips; a word that expands to many terms
+    /// reads the list of each.
+    #[must_use]
+    pub const fn within(self, docids: &Range<u32>) -> Self {
+        Self {
+            seen: Seen {
+                within: Some((docids.start, docids.end)),
+                ..self.seen
+            },
+            ..self
+        }
     }
 
     /// The segment.
@@ -69,7 +124,40 @@ impl<'s, S> View<'s, S> {
     /// Whether `docid` is deleted.
     #[must_use]
     pub fn is_deleted(&self, docid: u32) -> bool {
-        self.deleted.is_deleted(docid)
+        self.seen.deleted.is_deleted(docid)
+    }
+}
+
+impl<S: Source> View<'_, S> {
+    /// What the view adds to the statistics of `field`.
+    fn collection(&self, field: FieldId) -> CollectionStats {
+        let docs = self.segment.doc_count();
+        let Some((start, end)) = self.seen.within else {
+            return self.segment.field(field).map_or_else(
+                || CollectionStats::new(u64::from(docs), 0),
+                FieldStats::collection,
+            );
+        };
+        let norms = Norms::new(self.segment.norms(field));
+        let lengths = (start..end.min(docs)).map(|docid| norms.get(docid).len());
+        lengths.fold(CollectionStats::default(), |mut sum, length| {
+            sum.add_doc(length);
+            sum
+        })
+    }
+
+    /// How many documents hold the term of `postings`, which are of the segment.
+    fn df(&self, postings: &TermPostings<'_>) -> Result<u32, CorruptSegment> {
+        let Some((start, end)) = self.seen.within else {
+            return Ok(postings.df());
+        };
+        let mut reader = postings.reader()?;
+        let mut before = |docid| {
+            let reached = reader.advance(docid)?;
+            Ok::<_, CorruptSegment>(reached.map_or_else(|| reader.len(), |_| reader.pos()))
+        };
+        let first = before(start)?;
+        Ok(before(end.max(start))?.saturating_sub(first))
     }
 }
 
@@ -229,17 +317,13 @@ fn term_postings<'s, S: Source>(
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let dfs = (0..terms.len())
-        .map(|at| {
-            found.iter().fold(0u64, |sum, segment: &Vec<_>| {
-                let df = segment
-                    .get(at)
-                    .and_then(Option::as_ref)
-                    .map_or(0, TermPostings::df);
-                sum.saturating_add(u64::from(df))
-            })
-        })
-        .collect();
+    let mut dfs = alloc::vec![0u64; terms.len()];
+    for (view, held) in views.iter().zip(&found) {
+        for (df, postings) in dfs.iter_mut().zip(held) {
+            let held = postings.as_ref().map_or(Ok(0), |held| view.df(held))?;
+            *df = df.saturating_add(u64::from(held));
+        }
+    }
     Ok((found, dfs))
 }
 
@@ -407,14 +491,10 @@ fn params_for(spec: FieldSpec, params: Bm25Params) -> Bm25Params {
     }
 }
 
-/// The field's statistics over every segment, deleted documents included.
+/// The field's statistics over every view, deleted documents included.
 fn collection<S: Source>(views: &[View<'_, S>], field: FieldId) -> CollectionStats {
     views.iter().fold(CollectionStats::default(), |sum, view| {
-        let stats = view.segment.field(field).map_or_else(
-            || CollectionStats::new(u64::from(view.segment.doc_count()), 0),
-            FieldStats::collection,
-        );
-        sum.merge(stats)
+        sum.merge(view.collection(field))
     })
 }
 
@@ -454,7 +534,7 @@ fn rank<S: Source>(
     }
     let mut lists = Vec::with_capacity(present.len());
     for (part, norms, postings, weight, table) in &present {
-        let reader = LiveReader::new(postings.reader()?, view.deleted);
+        let reader = LiveReader::new(postings.reader()?, &view.seen);
         let scorer = part
             .bm25
             .scorer(*weight, Norms::new(norms), Impacts::new(table)?);

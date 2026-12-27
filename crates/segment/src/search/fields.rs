@@ -208,7 +208,7 @@ fn best_in_view<S: Source>(
         let term = part
             .bm25
             .scorer(weight, Norms::new(norms), Impacts::new(&table)?);
-        let mut reader = LiveReader::new(postings.reader()?, view.deleted);
+        let mut reader = LiveReader::new(postings.reader()?, &view.seen);
         for ((run, _), scores) in runs.iter().zip(&mut scores) {
             let Range { start, end } = run.docids;
             while reader.advance(start)?.is_some_and(|docid| docid < end) {
