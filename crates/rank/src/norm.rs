@@ -15,7 +15,6 @@
 //! bound computed from the smallest norm in a block bounds every document there.
 
 use core::fmt;
-use core::ops::Range;
 
 use crate::stats::CollectionStats;
 
@@ -123,14 +122,16 @@ impl<'a> Norms<'a> {
     /// The statistics of the documents `docids` alone, each as long as its norm says. One past
     /// the table counts as empty: a table no document has a token for need not be stored.
     #[must_use]
-    pub fn collection(self, docids: Range<u32>) -> CollectionStats {
-        docids.fold(CollectionStats::default(), |mut sum, docid| {
-            let norm = usize::try_from(docid)
-                .ok()
-                .and_then(|at| self.bytes.get(at));
-            sum.add_doc(norm.map_or(0, |&byte| FieldNorm(byte).len()));
-            sum
-        })
+    pub fn collection(self, docids: impl IntoIterator<Item = u32>) -> CollectionStats {
+        docids
+            .into_iter()
+            .fold(CollectionStats::default(), |mut sum, docid| {
+                let norm = usize::try_from(docid)
+                    .ok()
+                    .and_then(|at| self.bytes.get(at));
+                sum.add_doc(norm.map_or(0, |&byte| FieldNorm(byte).len()));
+                sum
+            })
     }
 }
 

@@ -35,6 +35,9 @@ exclude_re = [
     "replace < with > in Groups<'a, SIZE>::past",
     # A whole part of exactly `u32::MAX` saturates the same whether or not the rest is added.
     'replace > with >= in Line::at',
+    # Counting a run of documents by its ends or posting by posting comes to the same: the length
+    # only chooses the cheaper way.
+    'replace > with >= in Counted<.*>::of_list',
     # Short keys are held inline and long ones on the heap; both hold the same bytes.
     'delete match arm \(Some\(prefix\), Ok\(len\)\) in Key::copied',
     # A block whose rest the live run covers, compacted posting by posting, keeps the same

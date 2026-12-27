@@ -25,10 +25,48 @@ enum State {
     Deleted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hue {
+    Plain,
+    Vivid,
+}
+
+/// Which documents a query is asked of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    All,
+    Owner(u8),
+    Hue(Hue),
+    Both(u8, Hue),
+}
+
+impl Of {
+    const fn owner(self) -> Option<u8> {
+        match self {
+            Self::Owner(owner) | Self::Both(owner, _) => Some(owner),
+            Self::All | Self::Hue(_) => None,
+        }
+    }
+
+    const fn hue(self) -> Option<Hue> {
+        match self {
+            Self::Hue(hue) | Self::Both(_, hue) => Some(hue),
+            Self::All | Self::Owner(_) => None,
+        }
+    }
+
+    fn holds(self, doc: &Doc) -> bool {
+        self.owner().is_none_or(|owner| doc.owner == owner)
+            && self.hue().is_none_or(|hue| doc.hue == hue)
+    }
+}
+
 /// A document of one of the owners that share a segment.
 #[derive(Clone, Debug)]
 struct Doc {
     owner: u8,
+    /// Told apart from the others of its owner, among which it lies.
+    hue: Hue,
     body: Vec<String>,
     tags: Vec<String>,
     state: State,
@@ -117,20 +155,33 @@ fn answers(views: &[View<'_, Vec<u8>>], runs: &[Run], words: &[String; 3], k: us
     }
 }
 
-/// What segments of `shelves` answer: within the documents that `owner` owns, or of all they hold.
-fn asked(shelves: &[Shelf], owner: Option<u8>, words: &[String; 3], k: usize) -> Answers {
+/// The docids of the documents of `shelf` that `picked` says.
+fn docids(shelf: &Shelf, picked: impl Fn(&Doc) -> bool) -> DeletedDocs {
+    let numbered = (0..).zip(shelf);
+    let picked = numbered.filter(|(_, (_, doc))| picked(doc));
+    picked.map(|(docid, _)| docid).collect()
+}
+
+/// The documents of `shelves` that are `of` it alone.
+fn alone(shelves: &[Shelf; 2], of: Of) -> [Shelf; 2] {
+    shelves
+        .clone()
+        .map(|shelf| shelf.into_iter().filter(|(_, doc)| of.holds(doc)).collect())
+}
+
+/// What segments of `shelves` answer when asked `of` some of the documents they hold.
+fn asked(shelves: &[Shelf], of: Of, words: &[String; 3], k: usize) -> Answers {
     let segments: Vec<Segment<Vec<u8>>> = shelves
         .iter()
         .map(|shelf| Segment::open(image(shelf)).unwrap())
         .collect();
     let gone: Vec<DeletedDocs> = shelves
         .iter()
-        .map(|shelf| {
-            let gone = (0..)
-                .zip(shelf)
-                .filter(|(_, (_, doc))| doc.state == State::Deleted);
-            gone.map(|(docid, _)| docid).collect()
-        })
+        .map(|shelf| docids(shelf, |doc| doc.state == State::Deleted))
+        .collect();
+    let hidden: Vec<DeletedDocs> = shelves
+        .iter()
+        .map(|shelf| docids(shelf, |doc| of.hue().is_some_and(|hue| doc.hue != hue)))
         .collect();
     let mut views: Vec<View<'_, Vec<u8>>> = segments
         .iter()
@@ -141,7 +192,12 @@ fn asked(shelves: &[Shelf], owner: Option<u8>, words: &[String; 3], k: usize) ->
         .iter()
         .map(|segment| 0..segment.doc_count())
         .collect();
-    if let Some(owner) = owner {
+    if of.hue().is_some() {
+        for (view, hidden) in views.iter_mut().zip(&hidden) {
+            *view = view.without(hidden);
+        }
+    }
+    if let Some(owner) = of.owner() {
         let (start, end) = ([owner], [owner.saturating_add(1)]);
         for (view, range) in views.iter_mut().zip(&mut ranges) {
             *range = view.segment().docids_between(&start, Some(&end)).unwrap();
@@ -157,14 +213,18 @@ fn asked(shelves: &[Shelf], owner: Option<u8>, words: &[String; 3], k: usize) ->
 
 fn doc() -> impl Strategy<Value = Doc> {
     let words = |most| proptest::collection::vec("[ab]{1,3}", 0..most);
-    (0_u8..3, words(12), words(3), proptest::bool::weighted(0.2)).prop_map(
-        |(owner, body, tags, gone)| Doc {
-            owner,
-            body,
-            tags,
-            state: if gone { State::Deleted } else { State::Live },
-        },
-    )
+    let kind = (
+        0_u8..3,
+        proptest::bool::weighted(0.7),
+        proptest::bool::weighted(0.2),
+    );
+    (kind, words(12), words(3)).prop_map(|((owner, vivid, gone), body, tags)| Doc {
+        owner,
+        hue: if vivid { Hue::Vivid } else { Hue::Plain },
+        body,
+        tags,
+        state: if gone { State::Deleted } else { State::Live },
+    })
 }
 
 proptest! {
@@ -172,21 +232,22 @@ proptest! {
 
     /// Enough documents for lists of several blocks.
     #[test]
-    fn a_view_within_some_documents_answers_as_if_there_were_no_others(
+    fn a_view_of_some_documents_answers_as_if_there_were_no_others(
         first in proptest::collection::vec(doc(), 1..500),
         second in proptest::collection::vec(doc(), 1..40),
         words in proptest::array::uniform3("[ab]{1,3}"),
         k in 1_usize..30,
     ) {
         let shared = [shelf(&first), shelf(&second)];
-        for owner in 0..4 {
-            let alone = shared.clone().map(|shelf| {
-                shelf.into_iter().filter(|(_, doc)| doc.owner == owner).collect::<Shelf>()
-            });
+        let hues = [Hue::Plain, Hue::Vivid];
+        let owned = (0..4).flat_map(|owner| {
+            hues.map(|hue| Of::Both(owner, hue)).into_iter().chain([Of::Owner(owner)])
+        });
+        for of in owned.chain(hues.map(Of::Hue)) {
             prop_assert_eq!(
-                asked(&shared, Some(owner), &words, k),
-                asked(&alone, None, &words, k),
-                "owner {}", owner
+                asked(&shared, of, &words, k),
+                asked(&alone(&shared, of), Of::All, &words, k),
+                "{:?}", of
             );
         }
     }
@@ -196,20 +257,18 @@ proptest! {
 fn documents_without_a_field_count_as_empty_in_it() {
     let doc = |owner, body: &[&str]| Doc {
         owner,
+        hue: Hue::Plain,
         body: body.iter().copied().map(str::to_owned).collect(),
         tags: vec!["b".to_owned()],
         state: State::Live,
     };
     let bare = [doc(1, &[]), doc(1, &[]), doc(2, &[])];
     let shared = [shelf(&[doc(1, &["a", "b"]), doc(2, &["a"])]), shelf(&bare)];
-    let alone = shared.clone().map(|shelf| {
-        let own = shelf.into_iter().filter(|(_, doc)| doc.owner == 1);
-        own.collect::<Shelf>()
-    });
+    let of = Of::Owner(1);
     let words = ["a", "b", "ab"].map(str::to_owned);
     assert_eq!(
-        asked(&shared, Some(1), &words, 9),
-        asked(&alone, None, &words, 9)
+        asked(&shared, of, &words, 9),
+        asked(&alone(&shared, of), Of::All, &words, 9)
     );
 }
 
@@ -218,6 +277,7 @@ fn a_range_of_keys_is_a_range_of_docids() {
     let docs: Vec<Doc> = (0..400)
         .map(|n| Doc {
             owner: if n < 300 { 1 } else { 3 },
+            hue: Hue::Plain,
             body: vec!["a".to_owned()],
             tags: Vec::new(),
             state: State::Live,

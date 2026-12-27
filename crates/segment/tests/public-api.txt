@@ -119,6 +119,7 @@ pub const fn concorde_segment::DeletedDocs::new() -> Self
 impl concorde_segment::Deletions for concorde_segment::DeletedDocs
 pub fn concorde_segment::DeletedDocs::is_deleted(&self, u32) -> bool
 pub fn concorde_segment::DeletedDocs::live_run(&self, u32) -> core::option::Option<core::ops::range::RangeInclusive<u32>>
+pub fn concorde_segment::DeletedDocs::live_word(&self, u32) -> u64
 impl core::iter::traits::collect::FromIterator<u32> for concorde_segment::DeletedDocs
 pub fn concorde_segment::DeletedDocs::from_iter<I: core::iter::traits::collect::IntoIterator<Item = u32>>(I) -> Self
 pub struct concorde_segment::Document
@@ -294,6 +295,7 @@ pub fn concorde_segment::View<'s, S>::is_deleted(&self, u32) -> bool
 pub fn concorde_segment::View<'s, S>::new(&'s concorde_segment::Segment<S>, &'s dyn concorde_segment::Deletions) -> Self
 pub const fn concorde_segment::View<'s, S>::segment(&self) -> &'s concorde_segment::Segment<S>
 pub const fn concorde_segment::View<'s, S>::within(self, &core::ops::range::Range<u32>) -> Self
+pub const fn concorde_segment::View<'s, S>::without(self, &'s dyn concorde_segment::Deletions) -> Self
 impl<S: core::fmt::Debug> core::fmt::Debug for concorde_segment::View<'_, S>
 pub fn concorde_segment::View<'_, S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<S> core::clone::Clone for concorde_segment::View<'_, S>
@@ -308,9 +310,11 @@ pub fn concorde_segment::WordQuery::from_iter<I: core::iter::traits::collect::In
 pub trait concorde_segment::Deletions
 pub fn concorde_segment::Deletions::is_deleted(&self, u32) -> bool
 pub fn concorde_segment::Deletions::live_run(&self, u32) -> core::option::Option<core::ops::range::RangeInclusive<u32>>
+pub fn concorde_segment::Deletions::live_word(&self, u32) -> u64
 impl concorde_segment::Deletions for concorde_segment::DeletedDocs
 pub fn concorde_segment::DeletedDocs::is_deleted(&self, u32) -> bool
 pub fn concorde_segment::DeletedDocs::live_run(&self, u32) -> core::option::Option<core::ops::range::RangeInclusive<u32>>
+pub fn concorde_segment::DeletedDocs::live_word(&self, u32) -> u64
 pub trait concorde_segment::Source
 pub fn concorde_segment::Source::read(&self, usize, usize) -> alloc::borrow::Cow<'_, [u8]>
 pub fn concorde_segment::Source::size(&self) -> usize
