@@ -128,7 +128,10 @@ impl Counted<'_> {
             };
             let _landed = list.advance(*run.start())?;
             let counted = if run.end().saturating_sub(*run.start()) > long {
-                pass(&mut list, *run.end())?
+                let from = list.pos();
+                let next = list.advance(run.end().saturating_add(1))?;
+                let to = next.map_or_else(|| list.len(), |_| list.pos());
+                to.saturating_sub(from)
             } else {
                 let read = list.next_block(&mut block)?;
                 let read = block.iter().take(read);
@@ -141,20 +144,12 @@ impl Counted<'_> {
     }
 }
 
-/// Moves `postings` past docid `last`; returns how many that skips.
-fn pass(postings: &mut impl PostingReader, last: u32) -> Result<u32, CorruptPostings> {
-    let from = postings.pos();
-    let next = postings.advance(last.saturating_add(1))?;
-    let to = next.map_or_else(|| postings.len(), |_| postings.pos());
-    Ok(to.saturating_sub(from))
-}
-
 /// The docids of the bits set in `word`, whose lowest is docid `first`.
-fn docids_of(first: u32, mut word: u64) -> impl Iterator<Item = u32> {
-    core::iter::from_fn(move || {
-        let bit = word.trailing_zeros();
-        word &= word.wrapping_sub(1);
-        (bit < 64).then_some(first.saturating_add(bit))
+fn docids_of(first: u32, word: u64) -> impl Iterator<Item = u32> {
+    (0..word.count_ones()).scan(word, move |left, _| {
+        let bit = left.trailing_zeros();
+        *left &= left.wrapping_sub(1);
+        Some(first.saturating_add(bit))
     })
 }
 
