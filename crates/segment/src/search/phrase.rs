@@ -289,7 +289,7 @@ impl<'q, 'p> Matcher<'q, 'p> {
         let mut positions = Vec::with_capacity(required.len());
         let mut tables = Vec::with_capacity(required.len());
         for term in required {
-            readers.push(LiveReader::new(term.reader()?, view.deleted));
+            readers.push(LiveReader::new(term.reader()?, &view.seen));
             positions.push(term.positions()?.ok_or(PhraseError::NoPositions(field))?);
             tables.push(term.impacts(norms)?);
         }
@@ -300,7 +300,7 @@ impl<'q, 'p> Matcher<'q, 'p> {
                 continue;
             };
             others.push(Other {
-                reader: Some(LiveReader::new(term.reader()?, view.deleted)),
+                reader: Some(LiveReader::new(term.reader()?, &view.seen)),
                 table: term.impacts(norms)?,
                 weight,
             });

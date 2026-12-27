@@ -19,6 +19,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use concorde_index::Posting;
 use concorde_rank::CollectionStats;
+use core::ops::Range;
 
 /// An opened segment image, read from its [`Source`].
 ///
@@ -547,6 +548,39 @@ impl<S: Source> Segment<S> {
         Ok(Some(
             u32::try_from(docid).map_err(|_| CorruptSegment::Length)?,
         ))
+    }
+
+    /// The docids of the documents whose keys start at `start` and end before `end`, or run to
+    /// the last key when there is no end: they follow one another, as the keys do.
+    ///
+    /// # Errors
+    ///
+    /// [`CorruptSegment`] when a key block that would hold a bound is damaged.
+    pub fn docids_between(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Range<u32>, CorruptSegment> {
+        let start = self.docid_from(start)?;
+        let end = end.map_or_else(|| Ok(self.doc_count()), |end| self.docid_from(end))?;
+        Ok(start..end.max(start))
+    }
+
+    /// The first docid whose key is `key` or after it: the document count when none is.
+    fn docid_from(&self, key: &[u8]) -> Result<u32, CorruptSegment> {
+        let after = self
+            .key_index
+            .partition_point(|block| compare(&block.first, key).is_le());
+        let Some(at) = after.checked_sub(1) else {
+            return Ok(0);
+        };
+        let first =
+            u32::try_from(at.saturating_mul(KEY_BLOCK)).map_err(|_| CorruptSegment::Length)?;
+        let block = u32::try_from(KEY_BLOCK).map_err(|_| CorruptSegment::Length)?;
+        let docids: Vec<u32> = (first..first.saturating_add(block).min(self.doc_count())).collect();
+        let keys = self.keys_of(&docids)?;
+        let before = keys.partition_point(|held| compare(held, key).is_lt());
+        Ok(first.saturating_add(u32::try_from(before).map_err(|_| CorruptSegment::Length)?))
     }
 
     /// The keys of `docids` (ascending), each key block read and each group decoded at most once.

@@ -15,6 +15,9 @@
 //! bound computed from the smallest norm in a block bounds every document there.
 
 use core::fmt;
+use core::ops::Range;
+
+use crate::stats::CollectionStats;
 
 /// Lengths encoded exactly; longer ones are bucketed.
 const EXACT: u32 = 24;
@@ -116,6 +119,19 @@ impl<'a> Norms<'a> {
             .and_then(|at| self.bytes.get(at))
             .map_or(FieldNorm::LONGEST, |&byte| FieldNorm(byte))
     }
+
+    /// The statistics of the documents `docids` alone, each as long as its norm says. One past
+    /// the table counts as empty: a table no document has a token for need not be stored.
+    #[must_use]
+    pub fn collection(self, docids: Range<u32>) -> CollectionStats {
+        docids.fold(CollectionStats::default(), |mut sum, docid| {
+            let norm = usize::try_from(docid)
+                .ok()
+                .and_then(|at| self.bytes.get(at));
+            sum.add_doc(norm.map_or(0, |&byte| FieldNorm(byte).len()));
+            sum
+        })
+    }
 }
 
 #[cfg(test)]
@@ -168,6 +184,18 @@ mod tests {
         let norms = Norms::new(&[3, 200]);
         assert_eq!(norms.get(1).to_byte(), 200);
         assert_eq!(norms.get(2), FieldNorm::LONGEST);
+    }
+
+    #[test]
+    fn some_documents_make_a_collection_of_their_own() {
+        let norms = Norms::new(&[3, 5, 57, 7]);
+        assert_eq!(norms.collection(1..3), CollectionStats::new(2, 5 + 96));
+        assert_eq!(
+            norms.collection(3..6),
+            CollectionStats::new(3, 7),
+            "those past the table are empty"
+        );
+        assert_eq!(norms.collection(2..2), CollectionStats::default());
     }
 }
 
