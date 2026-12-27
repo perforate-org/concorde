@@ -138,12 +138,7 @@ impl<S: Source> View<'_, S> {
                 FieldStats::collection,
             );
         };
-        let norms = Norms::new(self.segment.norms(field));
-        let lengths = (start..end.min(docs)).map(|docid| norms.get(docid).len());
-        lengths.fold(CollectionStats::default(), |mut sum, length| {
-            sum.add_doc(length);
-            sum
-        })
+        Norms::new(self.segment.norms(field)).collection(start..end.min(docs))
     }
 
     /// How many documents hold the term of `postings`, which are of the segment.

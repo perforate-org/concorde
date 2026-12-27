@@ -193,6 +193,27 @@ proptest! {
 }
 
 #[test]
+fn documents_without_a_field_count_as_empty_in_it() {
+    let doc = |owner, body: &[&str]| Doc {
+        owner,
+        body: body.iter().copied().map(str::to_owned).collect(),
+        tags: vec!["b".to_owned()],
+        state: State::Live,
+    };
+    let bare = [doc(1, &[]), doc(1, &[]), doc(2, &[])];
+    let shared = [shelf(&[doc(1, &["a", "b"]), doc(2, &["a"])]), shelf(&bare)];
+    let alone = shared.clone().map(|shelf| {
+        let own = shelf.into_iter().filter(|(_, doc)| doc.owner == 1);
+        own.collect::<Shelf>()
+    });
+    let words = ["a", "b", "ab"].map(str::to_owned);
+    assert_eq!(
+        asked(&shared, Some(1), &words, 9),
+        asked(&alone, None, &words, 9)
+    );
+}
+
+#[test]
 fn a_range_of_keys_is_a_range_of_docids() {
     let docs: Vec<Doc> = (0..400)
         .map(|n| Doc {
