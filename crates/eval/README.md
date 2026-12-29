@@ -4,7 +4,7 @@ Retrieval-quality and performance harness for full-text search built on `concord
 answers two questions on a mixed suite of judged datasets: how good is the ranking (nDCG@10,
 Recall@100, MRR@10) and what does it cost (build time, query latency p50/p95/p99, index bytes).
 
-Gleaph and Oleaph are general-purpose databases with no assumed document distribution, so the
+Gleaph and Oleaph DB are general-purpose databases with no assumed document distribution, so the
 suite deliberately mixes short and long documents and queries, English and Japanese, and the
 report keeps every dataset separate and adds each retriever's mean and **worst** nDCG@10 across
 datasets. A change that helps long English articles and hurts short Japanese passages shows up
