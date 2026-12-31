@@ -14,19 +14,24 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   gate:
     name: Gate (fmt, clippy, test, doc, deslop, smells)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy, rust-analyzer
       # Rustdoc JSON for the public API snapshot needs the nightly `tests/public_api.rs` names.
       - run: rustup toolchain install nightly-2026-10-26 --profile minimal
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
           tool: just
       - run: cargo install --locked deslop-please@0.1.4
@@ -42,8 +47,10 @@ jobs:
     name: Kani proofs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: model-checking/kani-github-action@v1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
         with:
           kani-version: "0.67.0"
           args: -p concorde-index -p concorde-rank -p concorde-segment
@@ -58,15 +65,16 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           # A pull request checks out its merge commit; its first parent is the base it merges into.
           fetch-depth: 2
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # The public API snapshot test runs in every mutant's suite and needs the same nightly.
       - run: rustup toolchain install nightly-2026-10-26 --profile minimal
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
           tool: cargo-mutants,just
       - name: Limit a pull request to its diff
