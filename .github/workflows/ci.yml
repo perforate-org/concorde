@@ -85,3 +85,29 @@ jobs:
       # Round-robin, not slices: the mutants that hang the suite sit together in the source, and
       # one slice drew most of them.
       - run: just mutants --shard ${{ matrix.shard }}/4 --sharding round-robin ${MUTANTS_DIFF:-}
+
+  # Oleaph keeps the workflow, for all our repositories.
+  signed-off:
+    name: sign-off of outside commits
+    if: github.event_name == 'pull_request'
+    uses: perforate-org/oleaph/.github/workflows/signed-off.yml@main
+
+  # The one check that the rules of `main` name, whatever jobs there are.
+  all:
+    name: all checks
+    if: always()
+    needs:
+      - gate
+      - kani
+      - mutants
+      - signed-off
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed or was skipped
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          [ "$FAILED" = false ]
