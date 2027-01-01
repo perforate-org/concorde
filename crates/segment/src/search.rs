@@ -20,16 +20,15 @@
 mod expand;
 mod fields;
 mod fuzzy;
-mod live;
 mod phrase;
 mod seen;
 
 pub use expand::{Expansions, Fuzzy, Matched, Share, Word, WordQuery, terms_matching};
 pub use fields::{FieldPart, Run, Term, best_in_runs, search_fields};
 pub use fuzzy::Edits;
-pub use live::LiveDocs;
 
 pub use phrase::{Phrase, PhraseError, PhraseQuery, search_phrase};
+pub use seen::LiveDocs;
 
 use crate::blocks::Key;
 use crate::error::CorruptSegment;
@@ -50,8 +49,6 @@ use seen::Seen;
 pub struct View<'s, S> {
     segment: &'s Segment<S>,
     seen: Seen<'s>,
-    /// The statistics of the documents that count, where they are known without reading.
-    live: Option<&'s LiveDocs>,
 }
 
 impl<S> Clone for View<'_, S> {
@@ -77,7 +74,6 @@ impl<'s, S> View<'s, S> {
         Self {
             segment,
             seen: Seen::new(deleted),
-            live: None,
         }
     }
 
@@ -87,18 +83,10 @@ impl<'s, S> View<'s, S> {
     /// Views of the same documents so answer the same, whatever else was in their segments and
     /// however those merged since.
     #[must_use]
-    pub fn of_live(segment: &'s Segment<S>, live: &'s LiveDocs) -> Self {
-        let deleted = live.deleted();
-        let every = Self::new(segment, deleted);
-        // A term's documents need no counting where every one counts.
-        let view = if deleted.is_empty() {
-            every
-        } else {
-            every.without(deleted)
-        };
+    pub const fn of_live(segment: &'s Segment<S>, live: &'s LiveDocs) -> Self {
         Self {
-            live: Some(live),
-            ..view
+            segment,
+            seen: Seen::of_live(live),
         }
     }
 
@@ -123,7 +111,6 @@ impl<'s, S> View<'s, S> {
     pub const fn within(self, docids: &Range<u32>) -> Self {
         Self {
             seen: self.seen.within(docids.start, docids.end),
-            live: None,
             ..self
         }
     }
@@ -137,7 +124,6 @@ impl<'s, S> View<'s, S> {
     pub const fn without(self, hidden: &'s dyn Deletions) -> Self {
         Self {
             seen: self.seen.without(hidden),
-            live: None,
             ..self
         }
     }
@@ -158,18 +144,18 @@ impl<'s, S> View<'s, S> {
 impl<S: Source> View<'_, S> {
     /// What the view adds to the statistics of `field`.
     fn collection(&self, field: FieldId) -> CollectionStats {
-        if let Some(live) = self.live {
-            return live.collection(field);
+        let counted = self.seen.counted();
+        if let Some(known) = counted.known(field) {
+            return known;
         }
         let docs = self.segment.doc_count();
-        if self.seen.counted().are_all() {
+        if counted.are_all() {
             return self.segment.field(field).map_or_else(
                 || CollectionStats::new(u64::from(docs), 0),
                 FieldStats::collection,
             );
         }
         let norms = Norms::new(self.segment.norms(field));
-        let counted = self.seen.counted();
         norms.collection(counted.docids(docs))
     }
 

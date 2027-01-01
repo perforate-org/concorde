@@ -1,7 +1,13 @@
 //! Which of a segment's documents a query sees, and which of them count.
 
+mod live;
+
+pub use live::LiveDocs;
+
+use crate::field::FieldId;
 use crate::postings::Deletions;
 use concorde_index::{CorruptPostings, LOGICAL_BLOCK_SIZE, Posting, PostingReader};
+use concorde_rank::CollectionStats;
 use core::ops::RangeInclusive;
 
 /// How many postings are read at once to count them.
@@ -22,7 +28,26 @@ impl<'s> Seen<'s> {
             counted: Counted {
                 within: None,
                 hidden: None,
+                known: None,
             },
+        }
+    }
+
+    /// The `live` ones, as if there were no others: how many they are and how long is known.
+    pub(super) const fn of_live(live: &'s LiveDocs) -> Self {
+        let every = Self::new(live);
+        // A term's documents need no counting where every one counts.
+        let seen = if live.are_all() {
+            every
+        } else {
+            every.without(live)
+        };
+        Self {
+            counted: Counted {
+                known: Some(live),
+                ..seen.counted
+            },
+            ..seen
         }
     }
 
@@ -31,6 +56,7 @@ impl<'s> Seen<'s> {
         Self {
             counted: Counted {
                 within: Some((start, end)),
+                known: None,
                 ..self.counted
             },
             ..self
@@ -42,6 +68,7 @@ impl<'s> Seen<'s> {
         Self {
             counted: Counted {
                 hidden: Some(hidden),
+                known: None,
                 ..self.counted
             },
             ..self
@@ -90,12 +117,19 @@ pub(super) struct Counted<'s> {
     within: Option<(u32, u32)>,
     /// Those that do not count, as deletions.
     hidden: Option<&'s dyn Deletions>,
+    /// Them, where how many and how long they are is known without reading.
+    known: Option<&'s LiveDocs>,
 }
 
 impl Counted<'_> {
     /// Whether every document counts.
     pub(super) const fn are_all(&self) -> bool {
         self.within.is_none() && self.hidden.is_none()
+    }
+
+    /// The statistics of `field` in those that count, where they are known without reading.
+    pub(super) fn known(&self, field: FieldId) -> Option<CollectionStats> {
+        self.known.map(|live| live.collection(field))
     }
 
     /// Those that count before docid `end`, in order.
