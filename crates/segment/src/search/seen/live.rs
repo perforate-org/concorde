@@ -16,9 +16,10 @@ use core::ops::RangeInclusive;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveDocs {
     deleted: DeletedDocs,
-    /// How many are live, of no length.
-    docs: CollectionStats,
-    fields: Vec<(FieldId, CollectionStats)>,
+    /// How many are live.
+    docs: u64,
+    /// How long each field of theirs is, in all.
+    lengths: Vec<(FieldId, u64)>,
 }
 
 impl LiveDocs {
@@ -28,12 +29,12 @@ impl LiveDocs {
         let docs = segment.doc_count();
         let total = |spec: &FieldSpec| {
             let norms = Norms::new(segment.norms(spec.id()));
-            (spec.id(), norms.collection(0..docs))
+            (spec.id(), norms.collection(0..docs).total_len())
         };
         Self {
             deleted: DeletedDocs::new(),
-            docs: CollectionStats::new(u64::from(docs), 0),
-            fields: segment.schema().fields().iter().map(total).collect(),
+            docs: u64::from(docs),
+            lengths: segment.schema().fields().iter().map(total).collect(),
         }
     }
 
@@ -44,10 +45,10 @@ impl LiveDocs {
             return;
         }
         self.deleted.insert(docid);
-        self.docs.remove_doc(0);
-        for (field, stats) in &mut self.fields {
+        self.docs = self.docs.saturating_sub(1);
+        for (field, length) in &mut self.lengths {
             let one = Norms::new(segment.norms(*field)).collection([docid]);
-            stats.remove_doc(u32::try_from(one.total_len()).unwrap_or(u32::MAX));
+            *length = length.saturating_sub(one.total_len());
         }
     }
 
@@ -64,8 +65,8 @@ impl LiveDocs {
 
     /// The statistics of `field` in the live ones.
     pub(super) fn collection(&self, field: FieldId) -> CollectionStats {
-        let of_field = self.fields.iter().find(|(own, _)| *own == field);
-        of_field.map_or(self.docs, |(_, stats)| *stats)
+        let of_field = self.lengths.iter().find(|(own, _)| *own == field);
+        CollectionStats::new(self.docs, of_field.map_or(0, |(_, length)| *length))
     }
 }
 
