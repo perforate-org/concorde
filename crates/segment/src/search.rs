@@ -2,7 +2,9 @@
 //!
 //! The segments of an index are one collection: statistics (document count, total length,
 //! document frequency) are summed over them, counting deleted documents too, so every segment
-//! scores with the same weights and the sum needs no counter updated on every write. Each segment
+//! scores with the same weights and the sum needs no counter updated on every write. Where the
+//! answer must be that of the live documents alone, whatever was deleted and merged when, a view is
+//! [of its live ones](View::of_live), which are counted as they go. Each segment
 //! is then ranked in turn, largest first, with `concorde-index`'s driver, the `k`-th score found
 //! so far as the floor, and the hits are merged by score and then key: docids follow key order
 //! within a segment, so that is the driver's own tie-break, extended across segments. Keys are
@@ -18,12 +20,14 @@
 mod expand;
 mod fields;
 mod fuzzy;
+mod live;
 mod phrase;
 mod seen;
 
 pub use expand::{Expansions, Fuzzy, Matched, Share, Word, WordQuery, terms_matching};
 pub use fields::{FieldPart, Run, Term, best_in_runs, search_fields};
 pub use fuzzy::Edits;
+pub use live::LiveDocs;
 
 pub use phrase::{Phrase, PhraseError, PhraseQuery, search_phrase};
 
@@ -46,6 +50,8 @@ use seen::Seen;
 pub struct View<'s, S> {
     segment: &'s Segment<S>,
     seen: Seen<'s>,
+    /// The statistics of the documents that count, where they are known without reading.
+    live: Option<&'s LiveDocs>,
 }
 
 impl<S> Clone for View<'_, S> {
@@ -71,6 +77,38 @@ impl<'s, S> View<'s, S> {
         Self {
             segment,
             seen: Seen::new(deleted),
+            live: None,
+        }
+    }
+
+    /// The `live` documents of `segment`, as if it held no others: as [`Self::without`] those
+    /// deleted, but how many there are and how long is known already.
+    ///
+    /// Views of the same documents so answer the same, whatever else was in their segments and
+    /// however those merged since.
+    #[must_use]
+    pub fn of_live(segment: &'s Segment<S>, live: &'s LiveDocs) -> Self {
+        let deleted = live.deleted();
+        let every = Self::new(segment, deleted);
+        // A term's documents need no counting where every one counts.
+        let view = if deleted.is_empty() {
+            every
+        } else {
+            every.without(deleted)
+        };
+        Self {
+            live: Some(live),
+            ..view
+        }
+    }
+
+    /// It finding none of the documents that `hidden` calls deleted, in place of those it was
+    /// told of before: whether they count does not change.
+    #[must_use]
+    pub const fn hiding(self, hidden: &'s dyn Deletions) -> Self {
+        Self {
+            seen: self.seen.hiding(hidden),
+            ..self
         }
     }
 
@@ -85,6 +123,7 @@ impl<'s, S> View<'s, S> {
     pub const fn within(self, docids: &Range<u32>) -> Self {
         Self {
             seen: self.seen.within(docids.start, docids.end),
+            live: None,
             ..self
         }
     }
@@ -98,6 +137,7 @@ impl<'s, S> View<'s, S> {
     pub const fn without(self, hidden: &'s dyn Deletions) -> Self {
         Self {
             seen: self.seen.without(hidden),
+            live: None,
             ..self
         }
     }
@@ -118,6 +158,9 @@ impl<'s, S> View<'s, S> {
 impl<S: Source> View<'_, S> {
     /// What the view adds to the statistics of `field`.
     fn collection(&self, field: FieldId) -> CollectionStats {
+        if let Some(live) = self.live {
+            return live.collection(field);
+        }
         let docs = self.segment.doc_count();
         if self.seen.counted().are_all() {
             return self.segment.field(field).map_or_else(
@@ -470,7 +513,7 @@ fn params_for(spec: FieldSpec, params: Bm25Params) -> Bm25Params {
     }
 }
 
-/// The field's statistics over every view, deleted documents included.
+/// The field's statistics over what counts of every view.
 fn collection<S: Source>(views: &[View<'_, S>], field: FieldId) -> CollectionStats {
     views.iter().fold(CollectionStats::default(), |sum, view| {
         sum.merge(view.collection(field))

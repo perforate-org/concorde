@@ -48,6 +48,11 @@ impl<'s> Seen<'s> {
         }
     }
 
+    /// With `deleted` in place of those deleted until now. What counts stays.
+    pub(super) const fn hiding(self, deleted: &'s dyn Deletions) -> Self {
+        Self { deleted, ..self }
+    }
+
     /// The documents that count, deleted or not.
     pub(super) const fn counted(&self) -> &Counted<'s> {
         &self.counted

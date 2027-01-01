@@ -9,7 +9,7 @@
 use concorde_rank::Bm25Params;
 use concorde_segment::{
     Analyzer, DeletedDocs, Document, Edits, Expansions, FieldId, FieldPart, FieldSpec, Found,
-    Fuzzy, LengthNorms, Matched, Phrase, PhraseQuery, Positions, Run, Schema, Segment,
+    Fuzzy, LengthNorms, LiveDocs, Matched, Phrase, PhraseQuery, Positions, Run, Schema, Segment,
     SegmentWriter, Share, Term, View, Word, WordQuery, best_in_runs, search_fields, search_phrase,
     search_words, terms_matching,
 };
@@ -211,6 +211,39 @@ fn asked(shelves: &[Shelf], of: Of, words: &[String; 3], k: usize) -> Answers {
     answers(&views, &runs, words, k)
 }
 
+/// What segments of `shelves` answer when asked of their live documents alone, the plain ones of
+/// which are not to be found: they count alone.
+fn live(shelves: &[Shelf], words: &[String; 3], k: usize) -> Answers {
+    let open = |shelf| Segment::open(image(shelf)).unwrap();
+    let segments: Vec<Segment<Vec<u8>>> = shelves.iter().map(open).collect();
+    let held: Vec<(LiveDocs, DeletedDocs)> = segments
+        .iter()
+        .zip(shelves)
+        .map(|(segment, shelf)| {
+            let mut live = LiveDocs::all_of(segment);
+            for (docid, (_, doc)) in (0..).zip(shelf) {
+                if doc.state == State::Deleted {
+                    live.delete(segment, docid);
+                    live.delete(segment, docid);
+                }
+            }
+            live.delete(segment, segment.doc_count());
+            let plain = docids(shelf, |doc| {
+                doc.hue == Hue::Plain || doc.state == State::Deleted
+            });
+            (live, plain)
+        })
+        .collect();
+    let views: Vec<View<'_, Vec<u8>>> = segments
+        .iter()
+        .zip(&held)
+        .map(|(segment, (live, plain))| View::of_live(segment, live).hiding(plain))
+        .collect();
+    let run = |(at, segment): (usize, &Segment<_>)| Run::new(at, 0..segment.doc_count());
+    let runs: Vec<Run> = segments.iter().enumerate().map(run).collect();
+    answers(&views, &runs, words, k)
+}
+
 fn doc() -> impl Strategy<Value = Doc> {
     let words = |most| proptest::collection::vec("[ab]{1,3}", 0..most);
     let kind = (
@@ -250,6 +283,29 @@ proptest! {
                 "{:?}", of
             );
         }
+    }
+
+    /// The plain ones count, and are deleted only as the query's own.
+    #[test]
+    fn live_documents_answer_as_if_none_had_been_deleted(
+        first in proptest::collection::vec(doc(), 1..500),
+        second in proptest::collection::vec(doc(), 1..40),
+        words in proptest::array::uniform3("[ab]{1,3}"),
+        k in 1_usize..30,
+    ) {
+        let held = [shelf(&first), shelf(&second)];
+        let kept = held.clone().map(|shelf| -> Shelf {
+            shelf.into_iter().filter(|(_, doc)| doc.state == State::Live).collect()
+        });
+        // Plain ones that are told of no more, though they count.
+        let hidden = kept.map(|shelf| -> Shelf {
+            let hide = |(key, doc): (_, Doc)| {
+                let state = if doc.hue == Hue::Plain { State::Deleted } else { State::Live };
+                (key, Doc { state, ..doc })
+            };
+            shelf.into_iter().map(hide).collect()
+        });
+        prop_assert_eq!(live(&held, &words, k), asked(&hidden, Of::All, &words, k));
     }
 }
 

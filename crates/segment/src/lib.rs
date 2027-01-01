@@ -91,9 +91,9 @@ pub use field::{
 pub use postings::{DeletedDocs, Deletions, ListReader, PositionLists};
 pub use read::{FieldStats, Segment, TermPostings};
 pub use search::{
-    Edits, Expansions, FieldPart, Found, Fuzzy, Matched, Phrase, PhraseError, PhraseQuery, Run,
-    Share, Term, View, Word, WordQuery, best_in_runs, search, search_fields, search_phrase,
-    search_words, terms_matching,
+    Edits, Expansions, FieldPart, Found, Fuzzy, LiveDocs, Matched, Phrase, PhraseError,
+    PhraseQuery, Run, Share, Term, View, Word, WordQuery, best_in_runs, search, search_fields,
+    search_phrase, search_words, terms_matching,
 };
 pub use source::{Source, Spool, Stream};
 pub use write::merge::{Merge, Progress, merge};
