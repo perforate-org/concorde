@@ -234,6 +234,7 @@ impl Deletions for Counted<'_> {
 mod tests {
     use super::*;
     use crate::postings::DeletedDocs;
+    use crate::{Analyzer, Document, FieldSpec, Schema, Segment, SegmentWriter};
     use alloc::vec::Vec;
     use concorde_index::PlainReader;
 
@@ -305,6 +306,38 @@ mod tests {
         let of = |docids: &[u32]| every.counted().of_list(PlainReader::new(docids), 9);
         assert_eq!(of(&[1, 2, u32::MAX]), Ok(2));
         assert_eq!(of(&[9]), Ok(0), "the segment has no such document");
+    }
+
+    /// A segment of `docs` documents of one word each, in one field.
+    fn words(docs: u32) -> Segment<Vec<u8>> {
+        let field = FieldSpec::new(FieldId::new(0), Analyzer::new(0, 0));
+        let mut writer = SegmentWriter::new(Schema::new([field]).unwrap());
+        for docid in 0..docs {
+            let mut doc = Document::new(docid.to_be_bytes());
+            doc.add(FieldId::new(0), ["word"]);
+            writer.add(doc).unwrap();
+        }
+        Segment::open(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn how_many_live_ones_there_are_is_known_until_fewer_are_asked_of() {
+        let segment = words(130);
+        let field = FieldId::new(0);
+        let mut live = LiveDocs::all_of(&segment);
+        let known = |seen: Seen<'_>| seen.counted().known(field).map(CollectionStats::docs);
+        let every = Seen::of_live(&live);
+        assert!(every.counted().are_all(), "no term's documents are counted");
+        assert_eq!(known(every), Some(130));
+        live.delete(&segment, 70);
+        let some = Seen::of_live(&live);
+        assert!(!some.counted().are_all());
+        assert_eq!(known(some), Some(129));
+        let none = DeletedDocs::new();
+        assert_eq!(known(some.within(0, 99)), None);
+        assert_eq!(known(some.without(&none)), None);
+        assert_eq!(live.live_word(64), !(1 << 6));
+        assert_eq!(some.within(64, 128).counted().docids(130).count(), 63);
     }
 
     const DOCS: u32 = 5000;
