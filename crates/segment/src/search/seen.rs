@@ -1,7 +1,13 @@
 //! Which of a segment's documents a query sees, and which of them count.
 
+mod live;
+
+pub use live::LiveDocs;
+
+use crate::field::FieldId;
 use crate::postings::Deletions;
 use concorde_index::{CorruptPostings, LOGICAL_BLOCK_SIZE, Posting, PostingReader};
+use concorde_rank::CollectionStats;
 use core::ops::RangeInclusive;
 
 /// How many postings are read at once to count them.
@@ -22,7 +28,26 @@ impl<'s> Seen<'s> {
             counted: Counted {
                 within: None,
                 hidden: None,
+                known: None,
             },
+        }
+    }
+
+    /// The `live` ones, as if there were no others: how many they are and how long is known.
+    pub(super) const fn of_live(live: &'s LiveDocs) -> Self {
+        let every = Self::new(live);
+        // A term's documents need no counting where every one counts.
+        let seen = if live.are_all() {
+            every
+        } else {
+            every.without(live)
+        };
+        Self {
+            counted: Counted {
+                known: Some(live),
+                ..seen.counted
+            },
+            ..seen
         }
     }
 
@@ -31,6 +56,7 @@ impl<'s> Seen<'s> {
         Self {
             counted: Counted {
                 within: Some((start, end)),
+                known: None,
                 ..self.counted
             },
             ..self
@@ -42,10 +68,16 @@ impl<'s> Seen<'s> {
         Self {
             counted: Counted {
                 hidden: Some(hidden),
+                known: None,
                 ..self.counted
             },
             ..self
         }
+    }
+
+    /// With `deleted` in place of those deleted until now. What counts stays.
+    pub(super) const fn hiding(self, deleted: &'s dyn Deletions) -> Self {
+        Self { deleted, ..self }
     }
 
     /// The documents that count, deleted or not.
@@ -85,12 +117,19 @@ pub(super) struct Counted<'s> {
     within: Option<(u32, u32)>,
     /// Those that do not count, as deletions.
     hidden: Option<&'s dyn Deletions>,
+    /// Them, where how many and how long they are is known without reading.
+    known: Option<&'s LiveDocs>,
 }
 
 impl Counted<'_> {
     /// Whether every document counts.
     pub(super) const fn are_all(&self) -> bool {
         self.within.is_none() && self.hidden.is_none()
+    }
+
+    /// The statistics of `field` in those that count, where they are known without reading.
+    pub(super) fn known(&self, field: FieldId) -> Option<CollectionStats> {
+        self.known.map(|live| live.collection(field))
     }
 
     /// Those that count before docid `end`, in order.
@@ -195,6 +234,7 @@ impl Deletions for Counted<'_> {
 mod tests {
     use super::*;
     use crate::postings::DeletedDocs;
+    use crate::{Analyzer, Document, FieldSpec, Schema, Segment, SegmentWriter};
     use alloc::vec::Vec;
     use concorde_index::PlainReader;
 
@@ -266,6 +306,38 @@ mod tests {
         let of = |docids: &[u32]| every.counted().of_list(PlainReader::new(docids), 9);
         assert_eq!(of(&[1, 2, u32::MAX]), Ok(2));
         assert_eq!(of(&[9]), Ok(0), "the segment has no such document");
+    }
+
+    /// A segment of `docs` documents of one word each, in one field.
+    fn words(docs: u32) -> Segment<Vec<u8>> {
+        let field = FieldSpec::new(FieldId::new(0), Analyzer::new(0, 0));
+        let mut writer = SegmentWriter::new(Schema::new([field]).unwrap());
+        for docid in 0..docs {
+            let mut doc = Document::new(docid.to_be_bytes());
+            doc.add(FieldId::new(0), ["word"]);
+            writer.add(doc).unwrap();
+        }
+        Segment::open(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn how_many_live_ones_there_are_is_known_until_fewer_are_asked_of() {
+        let segment = words(130);
+        let field = FieldId::new(0);
+        let mut live = LiveDocs::all_of(&segment);
+        let known = |seen: Seen<'_>| seen.counted().known(field).map(CollectionStats::docs);
+        let every = Seen::of_live(&live);
+        assert!(every.counted().are_all(), "no term's documents are counted");
+        assert_eq!(known(every), Some(130));
+        live.delete(&segment, 70);
+        let some = Seen::of_live(&live);
+        assert!(!some.counted().are_all());
+        assert_eq!(known(some), Some(129));
+        let none = DeletedDocs::new();
+        assert_eq!(known(some.within(0, 99)), None);
+        assert_eq!(known(some.without(&none)), None);
+        assert_eq!(live.live_word(64), !(1 << 6));
+        assert_eq!(some.within(64, 128).counted().docids(130).count(), 63);
     }
 
     const DOCS: u32 = 5000;
